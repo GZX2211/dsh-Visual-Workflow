@@ -254,10 +254,10 @@
 
 ## 安装（Windows）
 
-> **版本适配**：本插件适配 **DeepSeek Harness `0.2.1-rc.2`**。请先安装或升级宿主（升级前先在外部终端**完全停止 dsh 进程**）：
+> **版本适配**：本插件适配 **DeepSeek Harness `0.3.0-rc.3`**。请先安装或升级宿主（升级前先在外部终端**完全停止 dsh 进程**）：
 >
 > ```bash
-> npm install -g @deepseek-ai/dsh@0.2.1-rc.2
+> npm install -g @deepseek-ai/dsh@0.3.0-rc.3
 > ```
 > tips：可直接将以下段落复制给 Claude Codex 等 AI 助手安装该插件。
 

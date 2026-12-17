@@ -257,10 +257,10 @@ Note: the right-side `ctx-out` context output port has been retired.
 
 ## Installation (Windows)
 
-> **Version compatibility**: This plugin targets **DeepSeek Harness `0.2.1-rc.2`**. Install or upgrade the host first (fully stop the dsh process in an external terminal before upgrading):
+> **Version compatibility**: This plugin targets **DeepSeek Harness `0.3.0-rc.3`**. Install or upgrade the host first (fully stop the dsh process in an external terminal before upgrading):
 >
 > ```bash
-> npm install -g @deepseek-ai/dsh@0.2.1-rc.2
+> npm install -g @deepseek-ai/dsh@0.3.0-rc.3
 > ```
 > Tip: you can copy the following section to an AI assistant such as Claude Codex to install the plugin.
 
