@@ -31,12 +31,20 @@ Thumbs.db
 # AI 提示词工程文件
 prompt/
 
+# AI 协作元数据（工作区记忆与本地会话状态，不入公共仓库）
+.workbuddy/
+
 # CodeGraph 本地索引（codegraph init 生成，不提交）
 .codegraph/
 codegraph.json
 
 # docs
 bug/
-docs/archive/
 reports/
-docs/collab
+# 历史归档留在本地不入库；仅本次（2026-12-17）的适配归档例外入库。
+docs/archive/*
+!docs/archive/00-团队协作规范_2026_12_17.md
+!docs/archive/01-项目与接入点_2026_12_17.md
+!docs/archive/02-上游变更与影响_2026_12_17.md
+!docs/archive/03-adaptation-plan_2026_12_17.md
+!docs/archive/07-验收报告_2026_12_17.md

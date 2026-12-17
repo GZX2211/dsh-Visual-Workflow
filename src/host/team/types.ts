@@ -1,70 +1,68 @@
 // src/host/team/types.ts
 //
-// 官方 Agent Team 服务的最小消费面（运行时守卫收窄；零官方类型依赖）。
+// Team 协同的最小消费面（DSH 0.3.0 rc.3）。
 //
-// 只声明插件真正消费的字段：创建 teammate、读取成员清单、向成员投递消息。
-// 不声明任务板与等待能力——插件不代替成员使用它们，成员自己持有全部官方工具。
-//
-// 为什么请求形状如此窄：官方 `TeamService.spawnTeammate` 只接受
-// name / description / prompt / context / provider / signal 六个字段，
-// 成员级模型、工具白名单与人设**不经过该请求**，由插件在子代理创建窗口内另行装配。
+// 官方 AgentTeam 服务的创建/通信/名册/等待 API 已全部移除（TeamService 仅剩任务能力，
+// UP/dsh-agent-team/src/index.ts:94-161）；Team 通信统一下沉到 ctx.subagents 原语。
+// 本模块只声明插件消费的字段，零官方类型依赖、运行时守卫收窄。
 
-/** 官方 Team 成员行（模型可见名 + 生命周期阶段 + 回合可用状态）。 */
+/**
+ * 官方 SubagentListEntry 的最小消费面（rc.3 递归目录行；control-types.ts:24-59）。
+ * - `activity:'running'|'inactive'` 投影为成员 status；
+ * - `name`（模型可见名，可能为斜杠路径）与 `label`（创建时持久标签）均用于按名复用匹配；
+ * - `kind:'diagnostic'` 行只带 reason，不是可复用成员。
+ */
+export interface SubagentListEntryLike {
+  id: string
+  kind?: 'child' | 'diagnostic'
+  activity?: 'running' | 'inactive'
+  name?: string
+  label?: string
+  mode?: string
+  reason?: string
+  depth?: number
+  path?: string
+}
+
+/** 成员视图（投影自 SubagentListEntry，供上游编排沿用既有 status 口径）。 */
 export interface TeamMemberViewLike {
   id: string
   name: string
   role: 'lead' | 'teammate'
-  /** running = 有回合在执行；inactive = 当前无回合（含未加载）；provisioning/failed = 创建态。 */
+  /** running=有回合在执行；inactive=当前无回合；provisioning/failed=旧宿主创建态（rc.3 不产）。 */
   status: 'running' | 'inactive' | 'provisioning' | 'failed'
   description?: string
   model?: string
 }
 
-/**
- * 创建 teammate 的请求。
- * prompt 是成员的首条用户消息；官方会在其前面插入成员身份提示（名字与 Lead 名）。
- */
-export interface TeamSpawnRequestLike {
-  /** 成员名：必须为小写短横线形式、长度不超过 64、且不等于 "lead"（官方校验）。 */
-  name: string
-  /** 成员职责简述（官方限制 200 字）。 */
-  description: string
-  prompt: Array<{ type: 'text'; text: string }>
-  /** fresh = 不携带 Lead 历史；fork = 继承 Lead 已完成轮次。 */
-  context: 'fresh' | 'fork'
-  /** 承接创建的延续子代理 provider 名（须支持可延续子代理）。 */
+/** 子代理激活请求（顶层字段；与 SubagentActivationSpecLike 同形，避免跨模块类型环）。 */
+export interface TeamActivationSpecLike {
   provider: string
+  label: string
+  /** 成员名（传给官方 name；同一父下唯一、永久不可复用）。 */
+  name: string
+  prompt: Array<{ type: 'text'; text: string }>
+  parent: unknown
   signal: AbortSignal
+  delivery: 'parent' | 'caller'
 }
 
-/** 创建结果：官方以 `{ member }` 包装返回成员行。 */
-export interface TeamSpawnResultLike {
-  member?: TeamMemberViewLike
-}
-
-/** 成员消息投递请求（target 为 teammate 名，或 "lead" 表示 Lead）。 */
-export interface TeamSendRequestLike {
-  target: string
-  content: Array<{ type: 'text'; text: string }>
-  signal: AbortSignal
-}
-
-/**
- * 投递结果：0.2.1 起为 `{ messageId }`（目标 inbox 已接受；随后执行与本次调用无关）。
- *
- * 【0.2.1 迁移】旧的 `status: 'accepted' | 'queued'` 随独立 outbox/重试机制一并移除；
- * 插件不消费投递状态（派发是否送达由编排层按成员运行态推导），故只保留 messageId。
- */
-export interface TeamSendResultLike {
-  messageId?: string
-}
-
-/** 官方 Team 服务最小结构（`ctx.agentTeams`）。 */
-export interface AgentTeamsServiceLike {
-  /** 以 Lead 身份创建一名成员；非 Lead 调用者被官方拒绝。 */
-  spawnTeammate(caller: unknown, request: TeamSpawnRequestLike): Promise<TeamSpawnResultLike | undefined>
-  /** 读取成员清单（含 Lead 伪行）；插件据此判定成员是否已存在以决定复用。 */
-  listMembers(caller: unknown): TeamMemberViewLike[]
-  /** 以成员身份向其他成员投递消息；Lead 亦为合法发送者。 */
-  sendMessage(caller: unknown, request: TeamSendRequestLike): Promise<TeamSendResultLike | undefined>
+/** 官方 subagents 运行时面（Team 成员路径消费的原语；rc.3 dsh-subagent/src/index.ts）。 */
+export interface TeamRuntimeLike {
+  /** 取共享树根（Activity 用 root.id 作 listDescendants/capacityOf 入参，:307）。 */
+  rootOf(caller: unknown): unknown
+  /** 名额/并发（`{running,limit}`，:316）。 */
+  capacityOf(caller: unknown): { running: number; limit: number }
+  /** 名字 → SessionId（:347）。 */
+  resolveName(caller: unknown, name: string, signal: AbortSignal): Promise<string>
+  /** 递归列后代（:465）。 */
+  listDescendants(rootSessionId: string, signal?: AbortSignal): Promise<readonly SubagentListEntryLike[]>
+  /** 统一激活入口（:275）。 */
+  startActivation(spec: TeamActivationSpecLike): Promise<{ childId: string; messageId?: unknown }>
+  /** 相邻投递（:384）。 */
+  sendMessage(sender: unknown, targetId: string, content: Array<{ type: 'text'; text: string }>, options: { signal?: AbortSignal }): Promise<unknown>
+  /** 尽力中断（:408）。 */
+  interrupt(childId: string, authority: { kind: 'user' } | { kind: 'ancestor'; agent: unknown }): unknown
+  /** 等待树工作收敛（:367；可选增强）。 */
+  waitForTreeWork?(root: unknown): Promise<boolean>
 }

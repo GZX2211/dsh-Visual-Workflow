@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import { ToolSwitchStore } from '../../../src/host/tools/infrastructure/tool-switches.js'
 import { listMcpServers } from '../../../src/host/mcp/registry.js'
 import { registerRoutes } from '../../../src/host/api/index.js'
-import { DEFAULT_DISABLED_ON_FIRST_INSTALL, RESERVED_TRANSPORT_TOOL } from '../../../src/host/shared/protocol.js'
+import { DEFAULT_DISABLED_ON_FIRST_INSTALL, RESERVED_TRANSPORT_TOOL, TEAM_TOOL_NAMES } from '../../../src/host/shared/protocol.js'
 import { cleanupAll, makeHarness, snapshotDshHome, type Harness } from './fixtures/api-harness.js'
 
 const restoreDshHome = snapshotDshHome()
@@ -329,7 +329,7 @@ describe('呈现语言（systemLanguage 能力缝）', () => {
   it('英文界面：pluginCatalog 工具卡片取 TOOL_EN 短描述，不加 [EN] 前缀', async () => {
     const h = await makeHarness({ systemLanguage: () => 'English' })
     const longEnglish = 'Apply one patch to a workflow template or the running instance; three op groups. '.repeat(4)
-    h.ctx.services.set('tools', { schemas: () => [{ name: 'wf_graph_patch', description: longEnglish }] })
+    h.ctx.services.set('tools', { getAll: () => [{ name: 'wf_graph_patch', description: longEnglish }] })
 
     const catalog = (await h.api.handle('pluginCatalog', {})) as { items: Array<{ name: string; description: string }> }
     const item = catalog.items.find((entry) => entry.name === 'wf_graph_patch')
@@ -372,5 +372,93 @@ describe('批量工具开关的保留名回报', () => {
     await h.host.toolSwitches.load()
     const result = (await h.api.handle('toolSwitchPutMany', { names: ['read'], disabled: true })) as { skipped?: string[] }
     expect(result.skipped).toEqual([])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// C5-B：rc.3 工具面迁移（tools.schemas → getAll、agents.roots → list、Team 补登记判据）
+// ---------------------------------------------------------------------------
+
+/** 记录 getAll 收到的 scope 参数，供 scope-key 语义断言用。 */
+function fakeToolsWithGetAll(entriesByScope: (scope?: unknown) => Array<{ name: string; description?: string }>) {
+  const scopes: unknown[] = []
+  return {
+    scopes,
+    service: {
+      getAll: (scope?: unknown) => {
+        scopes.push(scope)
+        return entriesByScope(scope)
+      },
+    },
+  }
+}
+
+describe('C5-B 插件目录工具面迁移（rc.3 getAll / list）', () => {
+  it('fake 仅提供 getAll（无 schemas）时列出工具，并剔除 run_code 传输名', async () => {
+    const h = await makeHarness()
+    const tools = fakeToolsWithGetAll(() => [
+      { name: 'wf_graph_patch', description: '补丁工具' },
+      { name: RESERVED_TRANSPORT_TOOL, description: '保留传输名' },
+    ])
+    h.ctx.services.set('tools', tools.service)
+    const catalog = (await h.api.handle('pluginCatalog', {})) as { items: Array<{ name: string }> }
+    const names = catalog.items.map((entry) => entry.name)
+    expect(names).toContain('wf_graph_patch')
+    expect(names).not.toContain(RESERVED_TRANSPORT_TOOL)
+    // scope key 必须是 agent 对象/租约键本身，不得传 agent.ctx（历史坑）
+    expect(tools.scopes).toContain(undefined)
+  })
+
+  it('agents.list() 返回的 agent scope 工具被并入目录（不再用 roots）', async () => {
+    const h = await makeHarness()
+    const liveAgent = { id: 'agent-scope-1' }
+    const tools = fakeToolsWithGetAll((scope) =>
+      scope === undefined ? [{ name: 'global_tool' }] : [{ name: 'scoped_tool' }])
+    h.ctx.services.set('tools', tools.service)
+    h.ctx.services.set('agents', {
+      list: () => [liveAgent],
+      get: () => undefined,
+    })
+    const catalog = (await h.api.handle('pluginCatalog', {})) as { items: Array<{ name: string }> }
+    const names = catalog.items.map((entry) => entry.name)
+    expect(names).toContain('global_tool')
+    expect(names).toContain('scoped_tool')
+    // list() 返回的 agent 对象本身作为 scope 传入（不是 agent.ctx）
+    expect(tools.scopes).toContain(liveAgent)
+  })
+
+  it('无 agentTeams 旧服务但工具面含首个 Team 工具时，9 个 Team 工具仍补登记', async () => {
+    const h = await makeHarness()
+    // 仅提供 getAll：返回首个 Team 工具（spawn_teammate）——代表成员 scope 的工具面可见。
+    // ctx 不注入 agentTeams：旧判据 agentTeamsServiceLike(ctx) 恒为 null。
+    const tools = fakeToolsWithGetAll(() => [{ name: TEAM_TOOL_NAMES[0], description: 'team tool' }])
+    h.ctx.services.set('tools', tools.service)
+    // 确保无 agentTeams 服务（FakeCtx 默认返回 undefined）
+    expect(h.ctx.get('agentTeams')).toBeUndefined()
+    const catalog = (await h.api.handle('pluginCatalog', {})) as { items: Array<{ name: string }> }
+    const names = catalog.items.map((entry) => entry.name)
+    for (const name of TEAM_TOOL_NAMES) {
+      expect(names, `Team 工具 ${name} 应补登记`).toContain(name)
+    }
+  })
+
+  it('工具面完全不含 Team 工具时不补登记（假可见不误补）', async () => {
+    const h = await makeHarness()
+    const tools = fakeToolsWithGetAll(() => [{ name: 'wf_graph_patch' }])
+    h.ctx.services.set('tools', tools.service)
+    const catalog = (await h.api.handle('pluginCatalog', {})) as { items: Array<{ name: string }> }
+    const names = catalog.items.map((entry) => entry.name)
+    expect(names).not.toContain(TEAM_TOOL_NAMES[0])
+  })
+
+  it('旧宿主无 getAll 但提供 schemas 时降级可读（// fallback 兼容，不回归）', async () => {
+    const h = await makeHarness()
+    // ecosystem.test.ts 等旧宿主 fake 仍以 schemas 暴露工具面：无 getAll 时须降级读取。
+    h.ctx.services.set('tools', {
+      schemas: (scope?: unknown) => scope === undefined ? [{ name: 'global_legacy' }] : [],
+    })
+    const catalog = (await h.api.handle('pluginCatalog', {})) as { items: Array<{ name: string }> }
+    const names = catalog.items.map((entry) => entry.name)
+    expect(names).toContain('global_legacy')
   })
 })

@@ -42,9 +42,9 @@ export function isRequestStreamError(error: unknown): boolean {
  * 读取请求体为 UTF-8 文本。
  *
  * 超限即 reject（以调用方注入的 errorOf 构造错误）并 destroy 请求；`settled` 保证
- * 无论超限、结束还是异常，只结算一次（后续块不再进入缓冲）。
- * 注意：这里不承担「超限后仍在缓冲」的修复——现网两份实现都已在入缓冲前 return
- * （见 reports/audit/CROSS-CUTTING.md §3.1）；settled 只用于保证结算唯一。
+ * 无论超限、结束、异常还是客户端中断，只结算一次（后续块不再进入缓冲）。
+ * 弱网加固（BUG-6）：官方 `IncomingMessage` 在客户端断开时可能只发 `aborted` 而
+ * 不发 `error`/`end`，故必须监听 `aborted` 并主动 reject，否则读体 Promise 永久悬挂。
  */
 export function readRequestBody(
   req: BodyRequest,
@@ -75,6 +75,12 @@ export function readRequestBody(
       settled = true
       const message = error instanceof Error ? error.message : String(error)
       reject(new RequestStreamError(message))
+    })
+    // 弱网断线：客户端中断时若不监听 aborted，end/error 可能永不到达 → Promise 悬挂。
+    req.on('aborted', () => {
+      if (settled) return
+      settled = true
+      reject(new RequestStreamError('request aborted before body was fully received'))
     })
   })
 }

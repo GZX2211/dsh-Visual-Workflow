@@ -33,7 +33,7 @@ import { subagentsServiceLike } from '../../../src/host/agent/agents-host.js'
 import { createChildToolFilterSetup, type ChildToolFilterSetup } from '../../../src/host/agent/child-tool-filter.js'
 import { createModelSelectionSetup, type ModelSelectionSetup } from '../../../src/host/agent/model-selection.js'
 import { createChildPromptSetup, type ChildPromptSetup } from '../../../src/host/agent/prompt-setup.js'
-import type { AgentTeamsServiceLike, TeamMemberViewLike } from '../../../src/host/team/index.js'
+import type { SubagentListEntryLike, TeamRuntimeLike } from '../../../src/host/team/index.js'
 import type { NodeStartInput } from '../../../src/host/orchestrator/index.js'
 import type { RoleNode, WorkflowDocument } from '../../../src/host/shared/graph-model.js'
 import { CHILD_AGENT_HIDDEN_TOOLS } from '../../../src/host/shared/protocol.js'
@@ -70,13 +70,13 @@ function blocks(text = '任务块'): Array<{ type: 'text'; text: string }> {
   return [{ type: 'text', text }]
 }
 
-/** 子代理服务 fake：记录创建/派发/中断（旧宿主面；无 getProvider，走 list 回退）。 */
+/** 子代理服务 fake：记录创建/派发/中断（0.3.0 顶层 spec 面；无 getProvider，走 list 回退）。 */
 class FakeSubagents implements SubagentsServiceLike {
   providers: string[] = ['spawn', 'fork', 'acp']
-  started: SubagentContinuableSpecLike[] = []
-  /** 复用派发记录（0.1.5-rc.1：sendMessage 为唯一推荐通道）。 */
+  started: SubagentActivationSpecLike[] = []
+  /** 复用派发记录（sendMessage 为官方唯一投递通道）。 */
   dispatches: Array<{ sender: unknown; targetId: string; content: unknown[]; signal?: AbortSignal }> = []
-  interrupts: Array<{ childId: string; authority: { kind: 'user'; parentSessionId: string } }> = []
+  interrupts: Array<{ childId: string; authority: { kind: 'user' } }> = []
   failStart: unknown = null
   /** 时序断言钩子（派发触发时回调，用于验证 setLimit 先于派发）。 */
   onDispatch?: () => void
@@ -84,7 +84,7 @@ class FakeSubagents implements SubagentsServiceLike {
   list(): string[] {
     return [...this.providers]
   }
-  async startContinuable(spec: SubagentContinuableSpecLike): Promise<{ childId: string }> {
+  async startActivation(spec: SubagentActivationSpecLike): Promise<{ childId: string }> {
     this.started.push(spec)
     if (this.failStart !== null) {
       const error = this.failStart
@@ -94,7 +94,7 @@ class FakeSubagents implements SubagentsServiceLike {
     this.seq += 1
     return { childId: `child-${this.seq}` }
   }
-  /** 相邻 Agent 投递（live 父 Agent → direct child）；0.1.5-rc.1 已无 followup 通道。 */
+  /** 相邻 Agent 投递（live 父 Agent → direct child）。 */
   async sendMessage(sender: unknown, targetId: string, content: unknown[], options: { signal?: AbortSignal }): Promise<void> {
     this.onDispatch?.()
     this.dispatches.push({ sender, targetId, content, signal: options.signal })
@@ -103,7 +103,7 @@ class FakeSubagents implements SubagentsServiceLike {
    * 尽力中断当前回合（可选能力：与生产 SubagentsServiceLike.interrupt? 同形）。
    * 声明为实例字段而非原型方法，使用例可显式置 undefined 覆盖「宿主未提供该能力」的旁路。
    */
-  interrupt: ((childId: string, authority: { kind: 'user'; parentSessionId: string }) => Promise<void>) | undefined =
+  interrupt: ((childId: string, authority: { kind: 'user' }) => Promise<void>) | undefined =
     async (childId, authority) => {
       this.interrupts.push({ childId, authority })
     }
@@ -455,7 +455,7 @@ describe('resolveAgentTools 白名单解析（§4.2 L219）', () => {
 // ---------------------------------------------------------------------------
 
 describe('NodeAgentRunner 创建/复用/派发', () => {
-  it('首次创建：startContinuable 调用（provider 首选/任务块首条注入/不再传 persona/白名单/agentOptions）+ 护栏登记', async () => {
+  it('首次创建：startActivation 顶层 spec（provider 首选/任务块首条注入/无 request 包装/白名单由 host 自装/agentOptions）+ 护栏登记', async () => {
     const h = await makeHarness()
     await h.store.saveToolCombo({ id: 'combo-c1', name: 'c1', tools: ['read', 'wf_ask_user'], mcpServers: [] })
     const result = await h.runner.startNodeTask(taskInput({ thinking: 'high' }))
@@ -465,10 +465,10 @@ describe('NodeAgentRunner 创建/复用/派发', () => {
     const spec = h.subagents.started[0]
     expect(spec.provider).toBe('spawn') // 首选序（零父上下文，避免父编排/上下文泄露）
     expect(spec.label).toBe('节点n-a1')
-    expect(spec.request.prompt).toEqual([{ type: 'text', text: '任务块' }]) // 首条消息=完整任务块
-    expect(spec.request.persona).toBeUndefined() // 角色 Prompt 改为 system prompt 段，不再传官方 persona
-    expect(spec.request.toolFilter).toEqual({ allow: ['read', 'wf_ask_user'] }) // 勾选∩可见（wf_ask_user 勾选注入）
-    expect(spec.request.agentOptions).toEqual({ provider: 'deepseek', model: 'deepseek-chat' })
+    expect(spec.prompt).toEqual([{ type: 'text', text: '任务块' }]) // 顶层首条消息=完整任务块
+    expect(spec).not.toHaveProperty('request') // request 包装层消失
+    expect(spec).not.toHaveProperty('toolFilter') // 白名单不进请求，由 host 在 agent/created 窗口自装
+    expect(spec.agentOptions).toEqual({ provider: 'deepseek', model: 'deepseek-chat' })
     expect(h.react.setLimit).toHaveBeenCalledWith('child-1', 7)
   })
 
@@ -487,10 +487,10 @@ describe('NodeAgentRunner 创建/复用/派发', () => {
     // 旧 child 的产出会张冠李戴）。create/reuse 两条路径的 created 语义不变。
     expect(rebuilt).toEqual({ childId: 'child-2', created: true, replacedChildId: 'child-1' })
     expect(h.subagents.started).toHaveLength(2)
-    // 旧子代理被尽力中断（保留会话；authority 为触发本次重建的会话）
+    // 旧子代理被尽力中断（保留会话；authority 仅 {kind:'user'}，sessionId 不再进 authority）
     await vi.waitFor(() => {
       expect(h.subagents.interrupts).toEqual([
-        { childId: 'child-1', authority: { kind: 'user', parentSessionId: 'session-1' } },
+        { childId: 'child-1', authority: { kind: 'user' } },
       ])
     }, { timeout: 5000 })
   })
@@ -505,10 +505,10 @@ describe('NodeAgentRunner 创建/复用/派发', () => {
     expect(h.subagents.interrupts).toHaveLength(0)
   })
 
-  it('白名单空 → 不传 toolFilter（边界由宿主组合决定）', async () => {
+  it('白名单装配不在请求中（无论空否，均由 host 在 agent/created 窗口自装 restrict）', async () => {
     const h = await makeHarness()
     await h.runner.ensureNodeChild(taskInput({ node: agentNode('n-a1', { presetId: '' }) }))
-    expect(h.subagents.started[0].request.toolFilter).toBeUndefined()
+    expect(h.subagents.started[0]).not.toHaveProperty('toolFilter')
   })
 
   it('父代理缺失 / subagents 缺失 / provider 不可用 → 明确报错', async () => {
@@ -582,10 +582,10 @@ describe('NodeAgentRunner 创建/复用/派发', () => {
     expect(h.react.setLimit).toHaveBeenCalledWith('child-1', 7)
   })
 
-  it('interruptChild：官方 interrupt（kind=user/parentSessionId）', async () => {
+  it('interruptChild：官方 interrupt（仅 kind=user，无 parentSessionId）', async () => {
     const h = await makeHarness()
     await h.runner.interruptChild('child-9', 'session-1')
-    expect(h.subagents.interrupts).toEqual([{ childId: 'child-9', authority: { kind: 'user', parentSessionId: 'session-1' } }])
+    expect(h.subagents.interrupts).toEqual([{ childId: 'child-9', authority: { kind: 'user' } }])
   })
 
   it('interruptChild：官方 interrupt 抛错时静默成功（中断尽力而为，不改写 NodeRunner 契约）', async () => {
@@ -682,21 +682,20 @@ describe('childVisibilityContribution（CHILD_AGENT_HIDDEN_TOOLS 双保险隐藏
 // 改 getProvider 按名探测、sendMessage/queuePrompt 相邻投递、interrupt(target, authority)。
 // 每子代理作用域装配由宿主在 agent/created 创建窗口内安装到 childCtx（runner 只负责创建）。
 
-/** rc.1 面子代理服务 fake（无 list/followup/registerContinuableSetup）。 */
+/** rc1 面子代理服务 fake（getProvider 探测 / 顶层 startActivation / sendMessage / interrupt）。 */
 class Rc1FakeSubagents implements SubagentsServiceLike {
   providers: Record<string, unknown> = { spawn: {}, fork: {}, acp: {} }
-  started: SubagentContinuableSpecLike[] = []
+  started: SubagentActivationSpecLike[] = []
   sent: Array<{ sender: unknown; targetId: string; content: unknown[]; signal?: AbortSignal }> = []
-  queued: Array<{ parent: unknown; childId: string; content: unknown[]; source: unknown; signal?: AbortSignal }> = []
-  interrupts: Array<{ childId: string; authority: { kind: 'user'; parentSessionId: string } }> = []
-  /** startContinuable 成功后回调（模拟官方 provider 发布 child agent → agents.get(childId) 可达）。 */
+  interrupts: Array<{ childId: string; authority: { kind: 'user' } }> = []
+  /** 创建成功后回调（模拟官方 provider 发布 child agent → agents.get(childId) 可达）。 */
   onStart?: (childId: string) => void
   private seq = 0
 
   getProvider(name: string): unknown {
     return this.providers[name]
   }
-  async startContinuable(spec: SubagentContinuableSpecLike): Promise<{ childId: string }> {
+  async startActivation(spec: SubagentActivationSpecLike): Promise<{ childId: string }> {
     this.started.push(spec)
     this.seq += 1
     const childId = `rc1-${this.seq}`
@@ -707,21 +706,20 @@ class Rc1FakeSubagents implements SubagentsServiceLike {
     this.sent.push({ sender, targetId, content, signal: options.signal })
     return `mid-${targetId}`
   }
-  async queuePrompt(parent: unknown, childId: string, content: Array<{ type: 'text'; text: string }>, source?: unknown, signal?: AbortSignal): Promise<unknown> {
-    this.queued.push({ parent, childId, content, source, signal })
-    return `mid-${childId}`
-  }
-  interrupt(childId: string, authority: { kind: 'user'; parentSessionId: string }): void {
+  interrupt(childId: string, authority: { kind: 'user' }): void {
     this.interrupts.push({ childId, authority })
   }
 }
 
-/** rc.1 面「仅 queuePrompt、无 sendMessage」的子代理 fake（投递回退分支用）。 */
+/**
+ * 「无 startActivation」的旧宿主 fake：仅 startContinuable（已移除）+ queuePrompt + interrupt。
+ * 用于验证「仅有旧创建方法被判定不支持创建」「无 sendMessage 时投递明确报错」两条 rc.3 行为。
+ */
 class Rc1QueueOnlySubagents implements SubagentsServiceLike {
   providers: Record<string, unknown> = { spawn: {} }
   started: SubagentContinuableSpecLike[] = []
   queued: Array<{ parent: unknown; childId: string; content: unknown[]; source: unknown; signal?: AbortSignal }> = []
-  interrupts: Array<{ childId: string; authority: { kind: 'user'; parentSessionId: string } }> = []
+  interrupts: Array<{ childId: string; authority: { kind: 'user' } }> = []
   onStart?: (childId: string) => void
   private seq = 0
 
@@ -739,7 +737,7 @@ class Rc1QueueOnlySubagents implements SubagentsServiceLike {
     this.queued.push({ parent, childId, content, source, signal })
     return `mid-${childId}`
   }
-  interrupt(childId: string, authority: { kind: 'user'; parentSessionId: string }): void {
+  interrupt(childId: string, authority: { kind: 'user' }): void {
     this.interrupts.push({ childId, authority })
   }
 }
@@ -752,7 +750,7 @@ class ActivationFakeSubagents implements SubagentsServiceLike {
   providers: Record<string, unknown> = { spawn: {}, fork: {} }
   activations: SubagentActivationSpecLike[] = []
   sent: Array<{ sender: unknown; targetId: string; content: unknown[]; signal?: AbortSignal }> = []
-  interrupts: Array<{ childId: string; authority: { kind: 'user'; parentSessionId: string } }> = []
+  interrupts: Array<{ childId: string; authority: { kind: 'user' } }> = []
   onStart?: (childId: string) => void
   private seq = 0
 
@@ -770,7 +768,7 @@ class ActivationFakeSubagents implements SubagentsServiceLike {
     this.sent.push({ sender, targetId, content, signal: options.signal })
     return `message-${targetId}`
   }
-  interrupt(childId: string, authority: { kind: 'user'; parentSessionId: string }): void {
+  interrupt(childId: string, authority: { kind: 'user' }): void {
     this.interrupts.push({ childId, authority })
   }
 }
@@ -789,15 +787,15 @@ describe('DSH 0.1.2 子代理 seam（getProvider 探测 / childSetup 安装 / se
     expect(detectSubagentProvider(legacy)).toBe('fork')
   })
 
-  it('创建：startContinuable(provider=spawn)（getProvider 探测）返回 created=true；装配由 host 的 agent/created 负责', async () => {
+  it('创建：startActivation(provider=spawn)（getProvider 探测）返回 created=true；装配由 host 的 agent/created 负责', async () => {
     const h = await makeHarness()
     await h.store.saveToolCombo({ id: 'combo-c1', name: 'c1', tools: ['read'], mcpServers: [] })
-    // 换成 rc.1 面 subagents：startContinuable 即发布 child agent（带 ctx）
+    // 0.3.0 面 subagents：startActivation 即发布 child agent（带 ctx）
     const rc1 = new Rc1FakeSubagents()
     rc1.onStart = (childId) => { h.agents.children.set(childId, { id: childId, ctx: { tag: `ctx-${childId}` } }) }
-    // 0.1.2 起每子代理作用域装配（角色提示词/工具可见性/模型选择/软截停）不再由 runner 在
-    // startContinuable 返回后安装，而是由 host 层监听 agent/created 在创建窗口内安装
-    // （见 visual-workflow-host.ts），避免首轮系统提示词/工具第二轮才更新。runner 只负责创建。
+    // 每子代理作用域装配（角色提示词/工具可见性/模型选择/软截停）不由 runner 在创建后安装，
+    // 而是由 host 层监听 agent/created 在创建窗口内安装（见 visual-workflow-host.ts）；
+    // runner 只负责创建。
     const runner = new NodeAgentRunner({
       store: h.store,
       agents: () => h.agents,
@@ -843,12 +841,11 @@ describe('DSH 0.1.2 子代理 seam（getProvider 探测 / childSetup 安装 / se
     runner.dispose()
   })
 
-  it('复用派发无 sendMessage 时回退 queuePrompt；interrupt 走 rc.1 签名', async () => {
+  it('仅含已移除创建方法（startContinuable）的旧宿主 → 创建明确报错；无 queuePrompt 兜底', async () => {
     const h = await makeHarness()
     await h.store.saveToolCombo({ id: 'combo-c1', name: 'c1', tools: ['read'], mcpServers: [] })
-    // 模拟宿主仅提供 queuePrompt（无 sendMessage）：deliverReuse 回退 queuePrompt
+    // 旧宿主仅提供 startContinuable/queuePrompt（无 startActivation）：rc.3 公开面已移除，不降级
     const queueOnly = new Rc1QueueOnlySubagents()
-    queueOnly.onStart = (childId) => h.agents.children.set(childId, { id: childId, ctx: {} })
     const runner = new NodeAgentRunner({
       store: h.store,
       agents: () => h.agents,
@@ -859,16 +856,9 @@ describe('DSH 0.1.2 子代理 seam（getProvider 探测 / childSetup 安装 / se
       modelSelection: h.modelSelection as unknown as ModelSelectionSetup,
       promptSetup: h.promptSetup as unknown as ChildPromptSetup,
     })
-    await runner.startNodeTask(taskInput())
-    const reused = await runner.startNodeTask(taskInput({ blocks: blocks('第三轮') }))
-    expect(reused).toEqual({ childId: 'rc1-1', created: false })
-    expect(queueOnly.queued).toHaveLength(1)
-    expect(queueOnly.queued[0].childId).toBe('rc1-1')
-    expect(queueOnly.queued[0].content).toEqual([{ type: 'text', text: '第三轮' }])
-
-    // interrupt：rc.1 服务方法 interrupt(target, { kind:'user', parentSessionId })
-    await runner.interruptChild('rc1-1', 'session-1')
-    expect(queueOnly.interrupts).toEqual([{ childId: 'rc1-1', authority: { kind: 'user', parentSessionId: 'session-1' } }])
+    await expect(runner.startNodeTask(taskInput())).rejects.toThrow(/缺少 startActivation/)
+    expect(queueOnly.started).toHaveLength(0) // startContinuable 不再被调用
+    expect(queueOnly.queued).toHaveLength(0) // queuePrompt 不再作为创建/投递兜底
     runner.dispose()
   })
 })
@@ -889,11 +879,11 @@ function toolsViewCtx(services: Record<string, unknown>): never {
 }
 
 describe('CordisToolsView / preset standing scope（acquireScope 租约）', () => {
-  it('presetToolNames：取租约 → schemas(key) → 释放租约', async () => {
+  it('presetToolNames：取租约 → getAll(key) → 释放租约', async () => {
     const presetKey = { preset: 'standard' }
     let released = 0
     const view = new CordisToolsView(toolsViewCtx({
-      tools: { schemas: (scope?: unknown) => (scope === presetKey ? [{ name: 'read' }, { name: 'write' }] : []) },
+      tools: { getAll: (scope?: unknown) => (scope === presetKey ? [{ name: 'read' }, { name: 'write' }] : []) },
       agentPresets: {
         list: async () => [{ id: 'standard' }],
         acquireScope: async () => ({ key: presetKey, [ASYNC_DISPOSE]: async () => { released += 1 } }),
@@ -906,7 +896,7 @@ describe('CordisToolsView / preset standing scope（acquireScope 租约）', () 
 
   it('acquireScope 缺失（0.1.5 旧宿主）：能力守卫判为不可用 → presetToolNames 返回 null', async () => {
     const view = new CordisToolsView(toolsViewCtx({
-      tools: { schemas: () => [{ name: 'read' }] },
+      tools: { getAll: () => [{ name: 'read' }] },
       agentPresets: { list: async () => [{ id: 'standard' }], standingKeyFor: async () => ({}) },
     }))
 
@@ -915,7 +905,7 @@ describe('CordisToolsView / preset standing scope（acquireScope 租约）', () 
 
   it('acquireScope 抛错：返回 null 不抛（降级为「无 preset 白名单」）', async () => {
     const view = new CordisToolsView(toolsViewCtx({
-      tools: { schemas: () => [{ name: 'read' }] },
+      tools: { getAll: () => [{ name: 'read' }] },
       agentPresets: {
         list: async () => [{ id: 'standard' }],
         acquireScope: async () => { throw new Error('preset 未激活') },
@@ -928,7 +918,7 @@ describe('CordisToolsView / preset standing scope（acquireScope 租约）', () 
   it('租约缺 key：返回 null，且租约仍被释放（不泄漏引用计数）', async () => {
     let released = 0
     const view = new CordisToolsView(toolsViewCtx({
-      tools: { schemas: () => [{ name: 'read' }] },
+      tools: { getAll: () => [{ name: 'read' }] },
       agentPresets: {
         list: async () => [{ id: 'standard' }],
         acquireScope: async () => ({ [ASYNC_DISPOSE]: async () => { released += 1 } }),
@@ -945,7 +935,7 @@ describe('CordisToolsView / preset standing scope（acquireScope 租约）', () 
     let released = 0
     const view = new CordisToolsView(toolsViewCtx({
       tools: {
-        schemas: (scope?: unknown) => {
+        getAll: (scope?: unknown) => {
           if (scope === undefined) return [{ name: 'glob' }]
           if (scope === scopeA) return [{ name: 'read' }]
           if (scope === scopeB) return [{ name: 'write' }]
@@ -967,6 +957,80 @@ describe('CordisToolsView / preset standing scope（acquireScope 租约）', () 
 })
 
 // ---------------------------------------------------------------------------
+// DSH 0.3.0 工具/根 Agent 读取 seam（getAll / list）
+// ---------------------------------------------------------------------------
+// 官方 rc.3：ToolsService.schemas/definitions/resolve/executable 全移除，读已注册工具改
+// getAll(scope)；AgentRegistry.roots() 已移除，存活根改 list()。以下用例的 fake **仅**
+// 提供新面，旧面缺失即应读到工具——当前实现仍读 schemas/roots，故红灯。
+
+describe('CordisToolsView / DSH 0.3.0 getAll + list seam', () => {
+  it('visibleToolNames：fake 仅提供 getAll 时读到全局层工具名（schemas 缺席）', async () => {
+    const view = new CordisToolsView(toolsViewCtx({
+      tools: { getAll: (scope?: unknown) => (scope === undefined ? [{ name: 'glob' }] : []) },
+    }))
+    expect(await view.visibleToolNames()).toEqual(['glob'])
+  })
+
+  it('agentToolNamesSync：用 getAll(scope)，scope 为 agents.get(sessionId) 同一对象（非 agent.ctx）', () => {
+    const parent = { id: 'session-1', ctx: { marker: 'ctx' } }
+    const scopes: unknown[] = []
+    const view = new CordisToolsView(toolsViewCtx({
+      tools: {
+        getAll: (scope?: unknown) => {
+          scopes.push(scope)
+          return scope === parent ? [{ name: 'team_tool' }] : []
+        },
+      },
+      agents: { get: (id: string) => (id === 'session-1' ? parent : undefined) },
+    }))
+    expect(view.agentToolNamesSync('session-1')).toEqual(['team_tool'])
+    expect(scopes).toContain(parent)
+    expect(scopes).not.toContain(parent.ctx)
+  })
+
+  it('presetToolNames：用 getAll(lease.key) 且读后释放租约', async () => {
+    const presetKey = { preset: 'standard' }
+    let released = 0
+    const scopes: unknown[] = []
+    const view = new CordisToolsView(toolsViewCtx({
+      tools: {
+        getAll: (scope?: unknown) => {
+          scopes.push(scope)
+          return scope === presetKey ? [{ name: 'read' }] : []
+        },
+      },
+      agentPresets: {
+        list: async () => [],
+        acquireScope: async () => ({ key: presetKey, [ASYNC_DISPOSE]: async () => { released += 1 } }),
+      },
+    }))
+    expect(await view.presetToolNames('standard')).toEqual(['read'])
+    expect(scopes).toContain(presetKey)
+    expect(released).toBe(1)
+  })
+
+  it('visibleToolNames：用 agents.list() 枚举存活根（无 roots）', async () => {
+    const rootA = { id: 'root-a' }
+    const rootB = { id: 'root-b' }
+    const scopes: unknown[] = []
+    const view = new CordisToolsView(toolsViewCtx({
+      tools: {
+        getAll: (scope?: unknown) => {
+          scopes.push(scope)
+          if (scope === rootA) return [{ name: 'tool_a' }]
+          if (scope === rootB) return [{ name: 'tool_b' }]
+          return []
+        },
+      },
+      agents: { get: () => undefined, list: () => [rootA, rootB] },
+    }))
+    expect((await view.visibleToolNames()).sort()).toEqual(['tool_a', 'tool_b'])
+    expect(scopes).toContain(rootA)
+    expect(scopes).toContain(rootB)
+  })
+})
+
+// ---------------------------------------------------------------------------
 // Team 成员路径：成员 childId 的登记与释放 / 官方不可用时的降级
 // ---------------------------------------------------------------------------
 // 为什么锁定此处：成员由官方 Team 创建（spawnTeammate），不经 ensureNodeChild，
@@ -980,7 +1044,7 @@ describe('Team 成员路径：childId 登记、释放与降级', () => {
     runner: NodeAgentRunner
     subagents: FakeSubagents
     drop: ReturnType<typeof vi.fn>
-    members: TeamMemberViewLike[]
+    members: SubagentListEntryLike[]
   }> {
     const dir = await mkdtemp(join(tmpdir(), 'vw-runner-member-'))
     cleanups.push(() => rm(dir, { recursive: true, force: true }))
@@ -992,17 +1056,22 @@ describe('Team 成员路径：childId 登记、释放与降级', () => {
     const agents = new FakeAgentsService()
     agents.parents.set('session-1', { id: 'session-1' })
     const react = { setLimit: vi.fn(), drop: vi.fn(), consumeCapped: vi.fn(() => false) }
-    const members: TeamMemberViewLike[] = []
+    const members: SubagentListEntryLike[] = []
     let seq = 0
-    const teams: AgentTeamsServiceLike = {
-      listMembers: () => members,
-      sendMessage: async () => ({ messageId: 'msg-1', status: 'accepted' }),
-      spawnTeammate: async (_caller, request) => {
+    // rc.3 Team 运行时面：subagents 原语（listDescendants 发现 / startActivation 创建 /
+    // resolveName+sendMessage 投递 / capacityOf 名额）。
+    const teams: TeamRuntimeLike = {
+      rootOf: () => ({ id: 'session-1' }),
+      capacityOf: () => ({ running: members.length, limit: 8 }),
+      resolveName: async (_caller, name) => members.find((m) => m.name === name || m.label === name)?.id ?? name,
+      listDescendants: async () => [...members],
+      startActivation: async (spec) => {
         seq += 1
-        const member: TeamMemberViewLike = { id: `member-child-${seq}`, name: request.name, role: 'teammate', status: 'inactive' }
-        members.push(member)
-        return { member }
+        members.push({ id: `member-child-${seq}`, kind: 'child', name: spec.name, label: spec.label, activity: 'inactive' })
+        return { childId: `member-child-${seq}` }
       },
+      sendMessage: async () => 'msg-1',
+      interrupt: () => {},
     }
     const toolsView = new FakeToolsView()
     // 官方 Team 工具面：判据要求父代理 scope 可见 spawn_teammate（官方工具与策略在成员 scope 注册）
@@ -1091,7 +1160,7 @@ describe('Team 成员路径：childId 登记、释放与降级', () => {
 // 插件只消费 prompt/parent/agentOptions；工具白名单由 host 在 agent/created 窗口内自装 restrict。
 
 describe('DSH 0.2.1 子代理 seam（startActivation）', () => {
-  it('仅 startActivation 可用时走统一激活入口：delivery=parent，request 不传 toolFilter', async () => {
+  it('仅 startActivation 可用时走统一激活入口：delivery=parent，顶层 spec 不传 toolFilter', async () => {
     const h = await makeHarness(new ActivationFakeSubagents())
     await h.store.saveToolCombo({ id: 'combo-c1', name: 'c1', tools: ['read', 'wf_ask_user'], mcpServers: [] })
     h.subagents.onStart = (childId) => {
@@ -1106,10 +1175,10 @@ describe('DSH 0.2.1 子代理 seam（startActivation）', () => {
     expect(spec.provider).toBe('spawn')
     expect(spec.label).toBe('节点n-a1')
     expect(spec.delivery).toBe('parent')
-    expect(spec.request.prompt).toEqual(blocks())
-    expect(spec.request.parent).toEqual({ id: 'session-1' })
-    expect(spec.request.agentOptions).toEqual({ provider: 'deepseek', model: 'deepseek-chat' })
-    expect('toolFilter' in spec.request).toBe(false)
+    expect(spec.prompt).toEqual(blocks())
+    expect(spec.parent).toEqual({ id: 'session-1' })
+    expect(spec.agentOptions).toEqual({ provider: 'deepseek', model: 'deepseek-chat' })
+    expect(spec).not.toHaveProperty('toolFilter')
     expect(spec.signal).toBeInstanceOf(AbortSignal)
   })
 
@@ -1143,6 +1212,95 @@ describe('DSH 0.2.1 子代理 seam（startActivation）', () => {
     const h = await makeHarness(incomplete)
     await h.store.saveToolCombo({ id: 'combo-c1', name: 'c1', tools: ['read'], mcpServers: [] })
 
-    await expect(h.runner.startNodeTask(taskInput())).rejects.toThrow('startActivation/startContinuable')
+    await expect(h.runner.startNodeTask(taskInput())).rejects.toThrow('startActivation')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// DSH 0.3.0 子代理 seam（startActivation 顶层化 / interrupt authority 收敛 / 兜底删除）
+// ---------------------------------------------------------------------------
+// 官方 rc.3：SubagentActivationSpec 继承 SubagentStartRequest，prompt/parent/agentOptions
+// 为顶层字段（UP/dsh-subagent/src/types.ts:37-54,152-199），无 request 包装层；
+// interrupt authority 仅 {kind:'user'} | {kind:'ancestor',agent}（:89-91），无 parentSessionId；
+// startContinuable/queuePrompt 公开面已全删。本组用例锁定 rc.3 顶层 spec / 收敛 authority /
+// 兜底删除三项行为（红灯→绿灯已完成）。
+
+/** rc.3 面：仅 startActivation（顶层 spec）+ sendMessage + interrupt + getProvider。 */
+class Rc3ActivationFakeSubagents implements SubagentsServiceLike {
+  providers: Record<string, unknown> = { spawn: {}, fork: {} }
+  activations: SubagentActivationSpecLike[] = []
+  sent: Array<{ sender: unknown; targetId: string; content: unknown[] }> = []
+  interrupts: Array<{ childId: string; authority: unknown }> = []
+  onStart?: (childId: string) => void
+  private seq = 0
+
+  getProvider(name: string): unknown { return this.providers[name] }
+  async startActivation(spec: SubagentActivationSpecLike): Promise<{ childId: string }> {
+    this.activations.push(spec)
+    this.seq += 1
+    const childId = `rc3-${this.seq}`
+    this.onStart?.(childId)
+    return { childId }
+  }
+  async sendMessage(sender: unknown, targetId: string, content: unknown[]): Promise<void> {
+    this.sent.push({ sender, targetId, content })
+  }
+  interrupt(childId: string, authority: unknown): void {
+    this.interrupts.push({ childId, authority })
+  }
+}
+
+describe('DSH 0.3.0 startActivation 顶层化 / interrupt / 兜底删除', () => {
+  it('startActivation 以顶层 prompt/parent/agentOptions 传参，request 包装层消失', async () => {
+    const rc3 = new Rc3ActivationFakeSubagents()
+    const h = await makeHarness(rc3)
+    await h.store.saveToolCombo({ id: 'combo-c1', name: 'c1', tools: ['read'], mcpServers: [] })
+    await h.runner.startNodeTask(taskInput())
+
+    expect(rc3.activations).toHaveLength(1)
+    const spec = rc3.activations[0]
+    expect(spec).not.toHaveProperty('request')
+    expect(spec.prompt).toEqual([{ type: 'text', text: '任务块' }])
+    expect(spec.agentOptions).toEqual({ provider: 'deepseek', model: 'deepseek-chat' })
+    expect(spec.delivery).toBe('parent')
+  })
+
+  it('startActivation 的 parent 为 agents.get(sessionId) 同一 live Agent 对象（UNAUTHORIZED 强校验）', async () => {
+    const rc3 = new Rc3ActivationFakeSubagents()
+    const h = await makeHarness(rc3)
+    await h.store.saveToolCombo({ id: 'combo-c1', name: 'c1', tools: ['read'], mcpServers: [] })
+    await h.runner.startNodeTask(taskInput())
+    const liveParent = h.agents.parents.get('session-1')
+    expect(rc3.activations[0].parent).toBe(liveParent)
+  })
+
+  it('仅有 startContinuable 的旧宿主被判定不支持创建（明确报缺少 startActivation）', async () => {
+    const legacy: SubagentsServiceLike = {
+      getProvider: () => ({}),
+      startContinuable: async () => ({ childId: 'legacy-1' }),
+      sendMessage: async () => undefined,
+      interrupt: () => {},
+    }
+    const h = await makeHarness(legacy)
+    await h.store.saveToolCombo({ id: 'combo-c1', name: 'c1', tools: ['read'], mcpServers: [] })
+    await expect(h.runner.startNodeTask(taskInput())).rejects.toThrow(/startActivation/)
+  })
+
+  it("interruptChild 只传 {kind:'user'}，无 parentSessionId", async () => {
+    const rc3 = new Rc3ActivationFakeSubagents()
+    const h = await makeHarness(rc3)
+    await h.runner.interruptChild('child-9', 'session-1')
+    expect(rc3.interrupts).toEqual([{ childId: 'child-9', authority: { kind: 'user' } }])
+  })
+
+  it('deliverReuse 仅 sendMessage 即可派发（queuePrompt 缺席不报错）', async () => {
+    const rc3 = new Rc3ActivationFakeSubagents()
+    const h = await makeHarness(rc3)
+    rc3.onStart = (childId) => { h.agents.children.set(childId, { id: childId, ctx: {} }) }
+    await h.store.saveToolCombo({ id: 'combo-c1', name: 'c1', tools: ['read'], mcpServers: [] })
+    await h.runner.startNodeTask(taskInput())
+    await h.runner.startNodeTask(taskInput({ blocks: blocks('第二轮') }))
+    expect(rc3.sent).toHaveLength(1)
+    expect(rc3.sent[0].content).toEqual([{ type: 'text', text: '第二轮' }])
   })
 })

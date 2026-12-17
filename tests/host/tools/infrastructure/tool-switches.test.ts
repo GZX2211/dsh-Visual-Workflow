@@ -21,6 +21,7 @@ import {
 } from '../../../../src/host/tools/infrastructure/tool-switches.js'
 import {
   DEFAULT_DISABLED_ON_FIRST_INSTALL,
+  RESERVED_TRANSPORT_TOOL,
   TEAM_SEND_MESSAGE,
   TEAM_SPAWN_TEAMMATE,
   WF_GRAPH_PATCH,
@@ -71,7 +72,7 @@ function sampleAssembly(): PromptAssemblyLike {
 }
 
 describe('ToolSwitchStore', () => {
-  it('越界防护：空名拒绝、run_code 可关闭（由端点层拦截，存储层只做非空校验）', async () => {
+  it('越界防护：空名拒绝；run_code 由保留名守护（见 BUG-7 用例）', async () => {
     const { store } = await makeStore()
     await expect(store.setDisabled('', true)).rejects.toThrow('工具名不能为空')
     await store.setDisabled('read', true)
@@ -277,5 +278,46 @@ describe('registerToolSwitchFilter', () => {
     const assembly = await listener.run(sampleAssembly())
     expect(assembly.tools?.map((t) => t.name)).toEqual(['wf_run_node', 'mcp__codegraph__codegraph_explore'])
     expect(assembly.sections?.map((s) => s.name)).not.toContain('tool:read')
+  })
+})
+
+describe('工具开关越权防护（BUG-7 / rc.3 chat-tools）', () => {
+  it('run_code 永不可关闭：单值开关拒绝保留名，不写盘', async () => {
+    const { store } = await makeInstalledStore()
+    await store.load()
+    await expect(store.setDisabled(RESERVED_TRANSPORT_TOOL, true)).rejects.toThrow(/保留|run_code/)
+    expect([...store.currentDisabled()]).toEqual([])
+    expect(await store.readDisabled()).toEqual([])
+  })
+
+  it('run_code 永不可关闭：批量开关忽略保留名（端点之外再设一道防线）', async () => {
+    const { store } = await makeInstalledStore()
+    await store.load()
+    const disabled = await store.setDisabledMany(['read', RESERVED_TRANSPORT_TOOL], true)
+    expect(disabled).toEqual(['read'])
+    expect([...store.currentDisabled()]).toEqual(['read'])
+    expect(await store.readDisabled()).toEqual(['read'])
+  })
+
+  it('assembly.tools 过滤只作用于模型可见层：不改原对象，Team 工具自身 scope 不受误删', async () => {
+    const { store } = await makeInstalledStore()
+    await store.load()
+    await store.setDisabled(TEAM_SPAWN_TEAMMATE, true) // 父代理可见层默认关闭项
+    const parentAssembly: PromptAssemblyLike = {
+      tools: [{ name: 'read' }, { name: TEAM_SPAWN_TEAMMATE }, { name: RESERVED_TRANSPORT_TOOL }],
+      sections: [{ name: `tool:${TEAM_SPAWN_TEAMMATE}`, text: '指引' }, { name: 'tools:sdk', text: '协议' }],
+    }
+    const original = JSON.stringify(parentAssembly)
+    const out = filterToolsInAssembly(parentAssembly, store.currentDisabled())
+    // 纯函数：返回新对象，不改动官方组装（后者是各 scope 的共享事实源）
+    expect(out).not.toBe(parentAssembly)
+    expect(JSON.stringify(parentAssembly)).toBe(original)
+    // run_code 恒不被过滤；Team 工具散文段按开关剔除
+    expect(out.tools?.map((t) => t.name)).toEqual(['read', RESERVED_TRANSPORT_TOOL])
+    expect(out.sections?.map((s) => s.name)).toEqual(['tools:sdk'])
+    // 成员自身 scope 的独立组装不携带父代理开关 → Team 工具仍在
+    const childAssembly: PromptAssemblyLike = { tools: [{ name: TEAM_SPAWN_TEAMMATE }], sections: [] }
+    expect(filterToolsInAssembly(childAssembly, new Set())).toBe(childAssembly)
+    expect(childAssembly.tools?.map((t) => t.name)).toEqual([TEAM_SPAWN_TEAMMATE])
   })
 })

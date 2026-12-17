@@ -247,3 +247,58 @@ describe('subagent/end 观察回写（§8 #21）', () => {
     expect(member.outputSummary).toBe('成员产出A')
   })
 })
+
+describe('subagent/end 结束原因结构化消费（BUG-4）', () => {
+  /** 派发节点并以给定 stopReason 结束，返回该节点记录。 */
+  async function endNode(stopReason: unknown, lastAssistantMessage?: unknown) {
+    const h = await makeHarness()
+    const { entry } = await start(h, makeFlow())
+    await h.runtime.wfRunNode(caller, { nodeId: 'n-a1' })
+    await h.runtime.handleSubagentEnd({ id: 'child-1', stopReason, lastAssistantMessage })
+    return entry.snapshot.nodes.find((n) => n.nodeId === 'n-a1')!
+  }
+
+  it('error → fail，且回写非空诊断（不再只有裸 stopReason）', async () => {
+    const node = await endNode('error')
+    expect(node.status).toBe('fail')
+    expect(node.stopReason ?? '').toContain('error')
+    // 官方 captureLocalResult 在 failureAt 存在时给出 error；节点必须留下可行动说明
+    expect((node.stopReason ?? '').length).toBeGreaterThan('error'.length)
+    expect(node.turns?.at(-1)?.stopReason).toBe(node.stopReason)
+  })
+
+  it('error 的诊断并入 lastAssistantMessage 文本（失败回合的可读线索）', async () => {
+    const node = await endNode('error', [{ type: 'text', text: '模型请求 401' }])
+    expect(node.status).toBe('fail')
+    expect(node.stopReason).toContain('401')
+  })
+
+  it('refusal / max-tokens 不误判成功，各自带原因诊断', async () => {
+    const refusal = await endNode('refusal')
+    expect(refusal.status).toBe('fail')
+    expect(refusal.stopReason).toContain('refusal')
+    expect((refusal.stopReason ?? '').length).toBeGreaterThan('refusal'.length)
+
+    const capped = await endNode('max-tokens')
+    expect(capped.status).toBe('fail')
+    expect(capped.stopReason).toContain('max-tokens')
+    expect((capped.stopReason ?? '').length).toBeGreaterThan('max-tokens'.length)
+  })
+
+  it('aborted 保守判 fail 并带中止诊断；未知原因保守 fail 且标注未知', async () => {
+    const aborted = await endNode('aborted')
+    expect(aborted.status).toBe('fail')
+    expect(aborted.stopReason).toContain('aborted')
+
+    const unknown = await endNode('brand-new-reason')
+    expect(unknown.status).toBe('fail')
+    expect(unknown.stopReason).toContain('brand-new-reason')
+    expect(unknown.stopReason).toMatch(/未知|保守/)
+  })
+
+  it('completed 保持原 stopReason 语义（结构化消费不误伤正常成功）', async () => {
+    const node = await endNode('completed', [{ type: 'text', text: 'A' }])
+    expect(node.status).toBe('ok')
+    expect(node.stopReason).toBe('completed')
+  })
+})

@@ -10,6 +10,27 @@ import { SUBAGENT_END_RETRY_DELAY_MS, SUBAGENT_END_RETRY_MAX } from './seams.js'
 import type { RunEntry, SubagentEndInfo } from './run-entry.js'
 import { RuntimeComm } from './runtime-comm.js'
 
+/**
+ * 官方 SubagentStopReason 词表（UP/dsh-subagent/src/types.ts:208-230）：
+ * completed / aborted / error / max-tokens / refusal。除 completed 外一律按失败处理，
+ * 并为失败回合写出**可行动诊断**（fail 节点不写 output，诊断由 stopReason 承载，
+ * 见 snapshot.ts 的 setNodeStatus 注释）。
+ */
+const FAILURE_STOP_REASON_LABELS: Readonly<Record<string, string>> = {
+  error: '子代理异常结束',
+  aborted: '子代理被中止',
+  'max-tokens': '模型输出被 token 上限截断，产出不完整',
+  refusal: '子代理拒绝任务',
+}
+
+/** 把 subagent/end 的结束原因翻译为节点结论与诊断文本。未知原因保守判 fail。 */
+function describeSubagentEnd(stopReason: unknown, text: string): { completed: boolean; stopReason: string } {
+  const reason = String(stopReason ?? '')
+  if (reason === 'completed') return { completed: true, stopReason: 'completed' }
+  const label = FAILURE_STOP_REASON_LABELS[reason] ?? `未知结束原因「${reason || '空'}」，按失败保守处理`
+  return { completed: false, stopReason: `${reason || 'unknown'}: ${label}${text ? `；${text}` : ''}` }
+}
+
 export class RuntimeObserve extends RuntimeComm {
   // ---- subagent/end 观察 ------------------------------------------------------
 
@@ -53,10 +74,6 @@ export class RuntimeObserve extends RuntimeComm {
       entry.inflight.delete(childId)
       entry.lastActiveAt = this.now()
       if (s.status !== 'running' && s.status !== 'paused') return
-      const stopReason = String(info?.stopReason ?? '')
-      // max-tokens = 模型输出被硬截断（内容不完整），不能视为成功（Bug 19）；
-      // 仅 completed 才算节点成功；ReAct 软截停由 consumeReactCapped 另判 react-capped。
-      const completed = stopReason === 'completed'
       // 完整产出先取全量（limit=0 不截断），再由 setNodeStatus 按两套口径各自截断：
       //   - nodes[].output        ← config.outputFullLimit（默认 100KB；断点回填与下游 ctx 注入的读取源）
       //   - nodes[].outputSummary ← OUTPUT_SUMMARY_LIMIT（6000 字；仅供界面展示）
@@ -64,6 +81,12 @@ export class RuntimeObserve extends RuntimeComm {
       // 导致 outputFullLimit 形同虚设（完整产出实际卡在 6000 字），下游节点与断点续跑
       // 都只能拿到被砍掉的产出。
       const outputText = lastAssistantText(info?.lastAssistantMessage, 0)
+      // 结构化消费官方 SubagentStopReason（BUG-4）：仅 completed 算成功；
+      // error/aborted/max-tokens/refusal 及未知原因一律 fail，并写出可行动诊断。
+      // max-tokens = 模型输出被硬截断（内容不完整），不能视为成功（Bug 19）；
+      // ReAct 软截停由 consumeReactCapped 另判 react-capped。
+      const outcome = describeSubagentEnd(info?.stopReason, outputText)
+      const completed = outcome.completed
       // 软截停（护栏）：触达 ReAct 上限仍正常产出——标记 react-capped（非失败）
       const reactCapped = this.deps.runner.consumeReactCapped?.(childId) === true
       // P0-1：Team 成员回合结束 ≠ 终态完成——它在团队内仍可被 send_message 唤醒，
@@ -76,7 +99,7 @@ export class RuntimeObserve extends RuntimeComm {
         output: outputText || '(子代理已完成，但无可汇总文本)',
         outputFullLimit: this.deps.config.outputFullLimit,
         now: this.now(),
-        stopReason,
+        stopReason: outcome.stopReason,
         recordTurn: true,
       })
       await this.persistWarn(entry)

@@ -7,7 +7,7 @@
 // 只覆盖「未卸载」路径，卸载竞态窗口无覆盖；本文件只断言「卸载后子代理 ctx 上
 // 不被安装任何贡献」这一可观察事实。
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -223,5 +223,93 @@ describe('内置父代理模板播种', () => {
     expect(parents).toHaveLength(1)
     expect(parents[0].id).toBe('role-parent-builtin')
     expect(parents[0].systemPrompt).toBe('用户改写的父代理职责')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Team 成员投递 seam（DSH 0.3.0：resolveName + sendMessage，不再调用 ctx.agentTeams）
+// ---------------------------------------------------------------------------
+
+describe('sendToTeammate（subagents 原语投递）', () => {
+  it('经 subagents.resolveName + sendMessage 投递；spy 收到解析后的 targetId，且无 agentTeams 调用', async () => {
+    const { root, host } = await bootHost()
+    const resolveName = vi.fn(async (_caller: unknown, _name: string, _signal: AbortSignal) => 'child-target-42')
+    const sendMessage = vi.fn(async (_sender: unknown, _targetId: string, _content: unknown[], _opts: unknown) => 'message-1')
+    const agentTeamsSend = vi.fn()
+    // 注入 rc.3 subagents 面 + 已移除的 agentTeams（若实现误调它会被 spy 捕获）
+    root.provide('subagents', {
+      startActivation: () => {},
+      sendMessage,
+      interrupt: () => {},
+      resolveName,
+    } as never)
+    root.provide('agentTeams', { sendMessage: agentTeamsSend } as never)
+
+    const parent = { id: 's1' } as never
+    await host.sendToTeammate(parent, 'm-n-req', [{ type: 'text', text: 'hi' }] as never, {})
+
+    expect(resolveName).toHaveBeenCalledTimes(1)
+    expect(resolveName.mock.calls[0][1]).toBe('m-n-req')
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+    expect(sendMessage.mock.calls[0][1]).toBe('child-target-42') // 收到解析后的 targetId，非成员名
+    expect(agentTeamsSend).not.toHaveBeenCalled()
+  })
+
+  it('subagents 面不可用 → 明确报错（不静默降级）', async () => {
+    const { host } = await bootHost()
+    await expect(
+      host.sendToTeammate({ id: 's1' } as never, 'm-n-req', [] as never, {}),
+    ).rejects.toThrow(/subagents|Team/)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 子代理作用域装配复核（C4-E / BUG-3 / BUG-8）
+// ---------------------------------------------------------------------------
+
+describe('子代理作用域装配复核（agent/created 不抛错 / 冷恢复状态留存）', () => {
+  it('onAgentCreated：某 contribution 抛错时处理器仍不抛（逐项 try/catch 隔离，ctx.serial 不破坏创建）', async () => {
+    const { host } = await bootHost()
+    const surface = host as unknown as HostEventSurface & { installChildScope?: (ctx: unknown, id: string) => () => void }
+    const probe = probeChildCtx()
+    // 注入一个必然抛错的 contribution：通过替换 installChildScope 数组首项不可行（私有），
+    // 改为让 probe.ctx.on 在首个监听器注册时抛错——contribution 逐项 try/catch 应隔离它，
+    // 处理器本身仍同步返回（不抛）。
+    const throwingCtx = {
+      ...(probe.ctx as object),
+      on: () => { throw new Error('contribution boom') },
+    }
+    expect(() => surface.onAgentCreated({ agent: { id: 'child-throw', ctx: throwingCtx } })).not.toThrow()
+  })
+
+  it('agent/disposed 后 childPromptStates 不删（冷恢复重发布时四类贡献可重装）', async () => {
+    const { host } = await bootHost()
+    const surface = host as unknown as HostEventSurface & { childPromptStates?: Map<string, unknown> }
+    const state = { systemPrompt: '角色', injectSystemPrompt: true, injectToolSections: true }
+    await surface.childPrompt.withPending(state, async () => {
+      const probe = probeChildCtx()
+      surface.onAgentCreated({ agent: { id: 'child-cold', ctx: probe.ctx } })
+    })
+    expect(surface.childPromptStates?.has('child-cold')).toBe(true)
+    surface.onAgentDisposed({ agent: { id: 'child-cold' } })
+    // 关键：disposed 只撤销 scope，不删除持久化状态（冷恢复重发布靠它重装）
+    expect(surface.childPromptStates?.has('child-cold')).toBe(true)
+  })
+})
+
+describe('followupChild（DSH 0.3.0 仅 sendMessage）', () => {
+  it('仅 sendMessage 投递；queuePrompt 缺席不报错，不调用已移除兜底', async () => {
+    const { root, host } = await bootHost()
+    const sendMessage = vi.fn(async (_p: unknown, _id: string, _c: unknown[], _o: unknown) => 'mid')
+    const queuePrompt = vi.fn(async () => 'unused')
+    root.provide('subagents', {
+      startActivation: () => {},
+      sendMessage,
+      interrupt: () => {},
+      queuePrompt, // 旧宿主残留：即便存在也不得被调用
+    } as never)
+    await host.followupChild({ id: 's1' } as never, 'child-1', [{ type: 'text', text: 'hi' }] as never, { source: {} })
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+    expect(queuePrompt).not.toHaveBeenCalled()
   })
 })

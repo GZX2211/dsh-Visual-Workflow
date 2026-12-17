@@ -145,3 +145,55 @@ describe('watchdog 看护与陈旧记录对账', () => {
     await expect(h.store.getRun('wf-legacy')).rejects.toThrow(/wf-legacy\.json/)
   })
 })
+
+describe('watchdog 终态收敛与冷恢复（BUG-5）', () => {
+  it('blocked（TURN_BLOCKED）终态在远未到 idleTimeout 时即收敛 failed', async () => {
+    const h = await makeHarness()
+    const { entry } = await start(h, makeFlow())
+    // 官方 agents-host 把 turn/end 的 blocked 翻译为 kind:'error' + TURN_BLOCKED（C4-D 口径）
+    h.agents.turnEnd = { kind: 'error', error: { code: 'TURN_BLOCKED', message: '父代理回合被拒绝（blocked）' } }
+    h.clock.now += 1 // 远小于 runIdleTimeoutMs=500
+    await sweepWatchdogOnce(h.runtime)
+    expect(entry.snapshot.status).toBe('failed')
+    expect(entry.snapshot.summary).toContain('blocked')
+    expect(h.runtime.flowLockInfo('flow-1')).toBeNull()
+  })
+
+  it('agent/status running 刷新基准：touchRunForSession 后距上次活动未满 idleTimeout 不停止', async () => {
+    const h = await makeHarness()
+    const { entry } = await start(h, makeFlow())
+    h.clock.now += 400
+    // 宿主 onAgentStatus 在父代理 status='running' 时调用 touchRunForSession
+    expect(h.runtime.touchRunForSession('session-1')).toBe(true)
+    h.clock.now += 200 // 累计 600 > 500，但距刷新仅 200
+    await sweepWatchdogOnce(h.runtime)
+    expect(entry.snapshot.status).toBe('running')
+    h.clock.now += 600
+    await sweepWatchdogOnce(h.runtime)
+    expect(entry.snapshot.status).toBe('stopped')
+  })
+
+  it('冷恢复重发布：agent/disposed 后短暂消失的子代理恢复运行时重新纳入 inflight，不误判孤儿', async () => {
+    const h = await makeHarness()
+    const { entry } = await start(h, makeFlow())
+    await h.runtime.wfRunNode(caller, { nodeId: 'n-a1' })
+    h.agents.runningChildren.add('child-1')
+    h.clock.now += 600
+    await sweepWatchdogOnce(h.runtime)
+    expect(entry.inflight.has('child-1')).toBe(true)
+
+    // 冷恢复窗口：子代理 agent/disposed 后短暂查询不到 → 自愈摘除（既有语义保留）
+    h.agents.runningChildren.delete('child-1')
+    await sweepWatchdogOnce(h.runtime)
+    expect(entry.inflight.has('child-1')).toBe(false)
+
+    // 同一 childId 重发布：必须重新纳入 inflight，否则空闲看护把在跑的子代理当孤儿
+    h.agents.runningChildren.add('child-1')
+    await sweepWatchdogOnce(h.runtime)
+    expect(entry.inflight.has('child-1')).toBe(true)
+    expect(entry.snapshot.status).toBe('running')
+    h.clock.now += 600
+    await sweepWatchdogOnce(h.runtime)
+    expect(entry.snapshot.status).toBe('running')
+  })
+})

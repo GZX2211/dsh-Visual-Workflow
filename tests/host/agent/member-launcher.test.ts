@@ -1,12 +1,12 @@
 // tests/host/agent/member-launcher.test.ts
 //
-// Team 成员启动器单测（官方 Agent Team 路径）：
-//   - available 判据：官方服务 / 根 Agent / provider / **官方工具面** 任一缺失即不可用；
-//   - 创建路径：调用官方 spawnTeammate，首条 prompt = 官方身份前缀 + 插件任务块，
+// Team 成员启动器单测（DSH 0.3.0 rc.3，subagents 原语路径）：
+//   - available 判据：Team 运行时面 / 根 Agent / provider / 工具面 任一缺失即不可用；
+//   - 创建路径：startActivation 顶层 spec（name/label/parent live/prompt），
 //     成员级组成（角色提示词 / 模型选择 / 工具白名单）在创建窗口内生效；
-//   - 复用路径：官方成员名永久不可复用 → 已存在同名成员改用 sendMessage 派发；
-//   - 失败路径：failed / provisioning 成员、无 provider、名额耗尽、组成签名变化告警；
-//   - 状态读源：memberStatusOf 直接读官方 roster（插件不维护第二套成员状态）。
+//   - 复用路径：resolveName → targetId + sendMessage 派发；
+//   - 失败路径：failed/provisioning、名额（capacityOf）、签名变化告警；
+//   - 状态读源：listDescendants 的 activity 投影（同步缓存供 memberStatusOf）。
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -19,7 +19,7 @@ import { createChildPromptSetup } from '../../../src/host/agent/prompt-setup.js'
 import { createModelSelectionSetup } from '../../../src/host/agent/model-selection.js'
 import type { NodeStartInput } from '../../../src/host/orchestrator/index.js'
 import type { RoleNode } from '../../../src/host/shared/graph-model.js'
-import type { AgentTeamsServiceLike, TeamMemberViewLike } from '../../../src/host/team/index.js'
+import type { SubagentListEntryLike, TeamActivationSpecLike, TeamRuntimeLike } from '../../../src/host/team/index.js'
 
 const cleanups: Array<() => Promise<void>> = []
 
@@ -59,7 +59,6 @@ class FakeChildCtx {
       : undefined),
   }
 
-  /** 瀑布链派发（沿用官方事件形状：除尾位 next 外参数逐个展开）。 */
   async dispatch(name: string, args: unknown[], terminal: () => Promise<unknown>): Promise<unknown> {
     const list = [...(this.listeners.get(name) ?? [])]
     let index = -1
@@ -78,27 +77,32 @@ class FakeChildCtx {
 // ---------------------------------------------------------------------------
 
 interface SpawnCapture {
-  request: { name: string; description: string; context: string; provider: string; prompt: unknown[] }
+  spec: TeamActivationSpecLike
   child: FakeChildCtx
 }
 
 interface Harness {
   launcher: TeamMemberLauncher
   store: FlowStore
-  teams: { spawnTeammate: ReturnType<typeof vi.fn>; sendMessage: ReturnType<typeof vi.fn>; listMembers: ReturnType<typeof vi.fn> }
+  runtime: {
+    startActivation: ReturnType<typeof vi.fn>
+    sendMessage: ReturnType<typeof vi.fn>
+    listDescendants: ReturnType<typeof vi.fn>
+    resolveName: ReturnType<typeof vi.fn>
+    capacityOf: ReturnType<typeof vi.fn>
+  }
   spawns: SpawnCapture[]
-  memberRows: TeamMemberViewLike[]
+  memberRows: SubagentListEntryLike[]
   react: { setLimit: ReturnType<typeof vi.fn>; drop: ReturnType<typeof vi.fn>; consumeCapped: ReturnType<typeof vi.fn> }
   resolveTools: ReturnType<typeof vi.fn>
   logger: { warn: ReturnType<typeof vi.fn>; info: ReturnType<typeof vi.fn>; debug: ReturnType<typeof vi.fn> }
   modelSelection: ReturnType<typeof createModelSelectionSetup>
   toolFilter: ReturnType<typeof createChildToolFilterSetup>
   promptSetup: ReturnType<typeof createChildPromptSetup>
-  /** 组成签名可变入口（验证签名变化告警而不重建成员）。 */
   setSignature(value: string): void
 }
 
-async function makeHarness(options: { root?: boolean; provider?: string; service?: boolean; toolFace?: boolean; memberLimit?: number } = {}): Promise<Harness> {
+async function makeHarness(options: { root?: boolean; provider?: string; service?: boolean; toolFace?: boolean; memberLimit?: number; capacityRunning?: number; capacityLimit?: number } = {}): Promise<Harness> {
   const dir = await mkdtemp(join(tmpdir(), 'vw-member-launcher-'))
   cleanups.push(() => rm(dir, { recursive: true, force: true }))
   const store = new FlowStore(dir)
@@ -109,26 +113,33 @@ async function makeHarness(options: { root?: boolean; provider?: string; service
   const promptSetup = createChildPromptSetup()
   let signature = 'signature-1'
 
-  const memberRows: TeamMemberViewLike[] = []
+  const memberRows: SubagentListEntryLike[] = []
   const spawns: SpawnCapture[] = []
   let seq = 0
 
-  const teams = {
-    listMembers: vi.fn(() => [...memberRows]),
-    sendMessage: vi.fn(async () => ({ messageId: 'msg-1', status: 'accepted' as const })),
-    spawnTeammate: vi.fn(async (_caller: unknown, request: { name: string; description: string; context: string; provider: string; prompt: unknown[] }) => {
+  const runtime = {
+    rootOf: vi.fn(() => ({ id: 'session-1' })),
+    capacityOf: vi.fn(() => ({
+      running: options.capacityRunning ?? memberRows.length,
+      limit: options.capacityLimit ?? options.memberLimit ?? 8,
+    })),
+    resolveName: vi.fn(async (_caller: unknown, name: string) => memberRows.find((m) => m.name === name || m.label === name)?.id ?? name),
+    listDescendants: vi.fn(async () => [...memberRows]),
+    startActivation: vi.fn(async (spec: TeamActivationSpecLike) => {
       seq += 1
       const childId = `child-${seq}`
       const child = new FakeChildCtx()
-      // 模拟宿主 agent/created：在创建窗口内安装每子代理作用域贡献（角色提示词/模型/工具白名单）
+      // 模拟宿主 agent/created：在创建窗口内安装每子代理作用域贡献
       promptSetup.contribution(child.ctx)
       modelSelection.contribution(child.ctx)
       toolFilter.contribution(child.ctx)
-      spawns.push({ request, child })
-      const row: TeamMemberViewLike = { id: childId, name: request.name, role: 'teammate', status: 'inactive' }
-      memberRows.push(row)
-      return { member: row }
+      spawns.push({ spec, child })
+      memberRows.push({ id: childId, kind: 'child', name: spec.name, label: spec.label, activity: 'inactive' })
+      return { childId }
     }),
+    sendMessage: vi.fn(async () => 'msg-1'),
+    interrupt: vi.fn(),
+    waitForTreeWork: vi.fn(async () => false),
   }
 
   const react = { setLimit: vi.fn(), drop: vi.fn(), consumeCapped: vi.fn(() => false) }
@@ -142,7 +153,7 @@ async function makeHarness(options: { root?: boolean; provider?: string; service
     store,
     agents: () => ((options.root ?? true) ? { get: (id: string) => (id === 'session-1' ? { id } : undefined) } as never : null),
     subagents: () => ({ getProvider: (name: string) => ((options.provider ?? 'spawn') === name ? { name } : undefined) } as never),
-    teams: () => ((options.service ?? true) ? (teams as unknown as AgentTeamsServiceLike) : null),
+    teams: () => ((options.service ?? true) ? (runtime as unknown as TeamRuntimeLike) : null),
     toolsView: {
       visibleToolNames: async () => [],
       presetToolNames: async () => null,
@@ -165,7 +176,7 @@ async function makeHarness(options: { root?: boolean; provider?: string; service
   return {
     launcher: new TeamMemberLauncher(deps),
     store,
-    teams,
+    runtime,
     spawns,
     memberRows,
     react,
@@ -212,44 +223,43 @@ function memberInput(overrides: Partial<NodeStartInput> = {}): NodeStartInput {
 // ---------------------------------------------------------------------------
 
 describe('TeamMemberLauncher.available', () => {
-  it('服务 / 根 Agent / provider / 官方工具面任一缺失 → 不可用（调用方降级为普通子代理）', async () => {
+  it('运行时面 / 根 Agent / provider / 工具面任一缺失 → 不可用（调用方降级）', async () => {
     expect((await makeHarness()).launcher.available('session-1')).toBe(true)
     expect((await makeHarness({ service: false })).launcher.available('session-1')).toBe(false)
     expect((await makeHarness({ root: false })).launcher.available('session-1')).toBe(false)
     expect((await makeHarness({ provider: 'missing' })).launcher.available('session-1')).toBe(false)
-    // 只挂领域服务（agent-team）而无工具/策略包（tool-agent-team）：成员拿不到官方九工具与 team:policy
     expect((await makeHarness({ toolFace: false })).launcher.available('session-1')).toBe(false)
   })
 })
 
 describe('TeamMemberLauncher.start（创建路径）', () => {
-  it('官方服务不可用 → 返回 null（不抛错，由调用方降级）', async () => {
+  it('Team 面不可用 → 返回 null（不抛错，由调用方降级）', async () => {
     const h = await makeHarness({ service: false })
     expect(await h.launcher.start(memberInput())).toBeNull()
-    expect(h.teams.spawnTeammate).not.toHaveBeenCalled()
+    expect(h.runtime.startActivation).not.toHaveBeenCalled()
   })
 
-  it('调用官方 spawnTeammate：成员名派生、职责为角色名、context=fresh、provider 探测', async () => {
+  it('调用 startActivation：成员名派生、label=名、parent 为 live Agent、provider 探测、delivery=parent', async () => {
     const h = await makeHarness()
     const result = await h.launcher.start(memberInput())
 
     expect(result).toEqual({ childId: 'child-1', target: 'm-n-be-dev', created: true })
-    expect(h.teams.spawnTeammate).toHaveBeenCalledTimes(1)
-    const request = h.spawns[0]?.request
-    expect(request?.name).toBe('m-n-be-dev')
-    expect(request?.description).toBe('后端开发工程师')
-    expect(request?.context).toBe('fresh')
-    expect(request?.provider).toBe('spawn')
+    expect(h.runtime.startActivation).toHaveBeenCalledTimes(1)
+    const spec = h.spawns[0]?.spec
+    expect(spec?.name).toBe('m-n-be-dev')
+    expect(spec?.label).toBe('m-n-be-dev')
+    expect(spec?.provider).toBe('spawn')
+    expect(spec?.delivery).toBe('parent')
+    expect(spec?.parent).toEqual({ id: 'session-1' }) // live Agent（UNAUTHORIZED 强校验入参）
   })
 
-  it('首条 prompt 只含插件任务块：身份由官方 team:identity 系统上下文注入', async () => {
+  it('首条 prompt 只含插件任务块', async () => {
     const h = await makeHarness()
     await h.launcher.start(memberInput())
-
-    expect(h.spawns[0]?.request.prompt).toEqual([{ type: 'text', text: '任务1' }])
+    expect(h.spawns[0]?.spec.prompt).toEqual([{ type: 'text', text: '任务1' }])
   })
 
-  it('成员级组成在创建窗口内生效：角色提示词段 / 工具白名单 / 模型选择三处均按该成员配置', async () => {
+  it('成员级组成在创建窗口内生效：角色提示词段 / 工具白名单 / 模型选择', async () => {
     const h = await makeHarness()
     await h.launcher.start(memberInput())
 
@@ -258,13 +268,12 @@ describe('TeamMemberLauncher.start（创建路径）', () => {
     expect(child!.sections[0]?.name).toBe('visual-workflow:prompt')
     expect((child!.sections[0]?.text as () => string)()).toBe('角色提示词：后端开发工程师')
     expect(child!.restrictCalls[0]).toEqual({ allow: ['read', 'write'] })
-    // 官方时序：selection 由组装期捕获，故先组装后请求
     await child!.dispatch('system-prompt/assemble', [{ variables: {} }, {}], async () => ({ variables: {} }))
     const resolved = await child!.dispatch('agent/request', [{}], async () => ({ provider: 'parent', model: 'parent', reasoningEffort: 'low' }))
     expect(resolved).toEqual({ provider: 'commandcode', model: 'deepseek/deepseek-v4.1-flash' })
   })
 
-  it('成员工具白名单解析沿用普通节点路径口径（成员节点 + 全局关闭工具快照）', async () => {
+  it('成员工具白名单解析沿用普通节点路径口径', async () => {
     const h = await makeHarness()
     await h.launcher.start(memberInput())
     const firstArg = h.resolveTools.mock.calls[0]?.[0] as Record<string, unknown>
@@ -286,51 +295,50 @@ describe('TeamMemberLauncher.start（创建路径）', () => {
 })
 
 describe('TeamMemberLauncher.start（复用路径）', () => {
-  it('官方成员名已存在 → 不重建，改用 sendMessage 派发本轮任务（created=false）', async () => {
+  it('同名成员已存在 → 不重建，resolveName→sendMessage 派发（created=false）', async () => {
     const h = await makeHarness()
-    h.memberRows.push({ id: 'child-existing', name: 'm-n-be-dev', role: 'teammate', status: 'inactive' })
+    h.memberRows.push({ id: 'child-existing', kind: 'child', name: 'm-n-be-dev', label: 'm-n-be-dev', activity: 'inactive' })
 
     const result = await h.launcher.start(memberInput())
 
-    expect(h.teams.spawnTeammate).not.toHaveBeenCalled()
-    expect(h.teams.sendMessage).toHaveBeenCalledTimes(1)
-    const request = h.teams.sendMessage.mock.calls[0]?.[1] as Record<string, unknown>
-    expect(request.target).toBe('m-n-be-dev')
-    expect(request.content).toEqual([{ type: 'text', text: '任务1' }])
+    expect(h.runtime.startActivation).not.toHaveBeenCalled()
+    expect(h.runtime.sendMessage).toHaveBeenCalledTimes(1)
+    expect(h.runtime.sendMessage.mock.calls[0]?.[1]).toBe('child-existing') // targetId（resolveName 结果）
+    expect(h.runtime.sendMessage.mock.calls[0]?.[2]).toEqual([{ type: 'text', text: '任务1' }])
     expect(result).toEqual({ childId: 'child-existing', target: 'm-n-be-dev', created: false })
   })
 
-  it('复用路径同样刷新成员护栏上限并留存组成（供重发布重装）', async () => {
+  it('复用路径同样刷新护栏上限并留存组成（供重发布重装）', async () => {
     const h = await makeHarness()
-    h.memberRows.push({ id: 'child-existing', name: 'm-n-be-dev', role: 'teammate', status: 'running' })
+    h.memberRows.push({ id: 'child-existing', kind: 'child', name: 'm-n-be-dev', label: 'm-n-be-dev', activity: 'running' })
     await h.launcher.start(memberInput({ iterationLimit: 7 }))
     expect(h.react.setLimit).toHaveBeenCalledWith('child-existing', 7)
-    const restored = h.toolFilter.restore('child-existing', new FakeChildCtx().ctx)
-    expect(restored).toBeTypeOf('function')
+    expect(h.toolFilter.restore('child-existing', new FakeChildCtx().ctx)).toBeTypeOf('function')
   })
 
   it('复用不占新名额：名额已满时既有成员仍可正常派发', async () => {
-    const h = await makeHarness({ memberLimit: 1 })
-    h.memberRows.push({ id: 'child-existing', name: 'm-n-be-dev', role: 'teammate', status: 'inactive' })
-
+    const h = await makeHarness({ capacityRunning: 5, capacityLimit: 5 })
+    h.memberRows.push({ id: 'child-existing', kind: 'child', name: 'm-n-be-dev', label: 'm-n-be-dev', activity: 'inactive' })
     const result = await h.launcher.start(memberInput())
-
     expect(result).toEqual({ childId: 'child-existing', target: 'm-n-be-dev', created: false })
   })
 })
 
 describe('TeamMemberLauncher.start（失败与诊断路径）', () => {
-  it('同名成员创建失败（failed）：既不能复用也不能重建 → 抛出可行动错误', async () => {
+  it('同名成员创建失败（failed）：不复用 → 抛出可行动错误', async () => {
     const h = await makeHarness()
-    h.memberRows.push({ id: 'child-dead', name: 'm-n-be-dev', role: 'teammate', status: 'failed' })
+    h.memberRows.push({ id: 'child-dead', kind: 'child', name: 'm-n-be-dev', label: 'm-n-be-dev', activity: 'inactive' })
+    // rc.3 不产 failed status；注入 legacy status/role 形状（projectMemberView 识别后直返）触发诊断分支
+    Object.assign(h.memberRows[0], { status: 'failed', role: 'teammate' })
     await expect(h.launcher.start(memberInput())).rejects.toThrow(/创建失败且名字已被占用/)
-    expect(h.teams.spawnTeammate).not.toHaveBeenCalled()
-    expect(h.teams.sendMessage).not.toHaveBeenCalled()
+    expect(h.runtime.startActivation).not.toHaveBeenCalled()
+    expect(h.runtime.sendMessage).not.toHaveBeenCalled()
   })
 
   it('同名成员仍在创建（provisioning）：提示稍后重试', async () => {
     const h = await makeHarness()
-    h.memberRows.push({ id: 'child-pending', name: 'm-n-be-dev', role: 'teammate', status: 'provisioning' })
+    h.memberRows.push({ id: 'child-pending', kind: 'child', name: 'm-n-be-dev', label: 'm-n-be-dev', activity: 'inactive' })
+    Object.assign(h.memberRows[0], { status: 'provisioning', role: 'teammate' })
     await expect(h.launcher.start(memberInput())).rejects.toThrow(/仍在创建中/)
   })
 
@@ -339,39 +347,36 @@ describe('TeamMemberLauncher.start（失败与诊断路径）', () => {
     await expect(h.launcher.start(memberInput())).rejects.toThrow(/没有可用的子代理 provider/)
   })
 
-  it('名额耗尽：新建成员前给出可行动错误（官方 maxMembers 按会话累计，含失败的成员）', async () => {
-    const h = await makeHarness({ memberLimit: 1 })
-    // lead 伪行不占名额（官方 listMembers 含 Lead 行）
-    h.memberRows.push({ id: 'lead', name: 'lead', role: 'lead', status: 'running' })
-    h.memberRows.push({ id: 'child-other', name: 'm-other', role: 'teammate', status: 'failed' })
-
-    await expect(h.launcher.start(memberInput())).rejects.toThrow(/名额已用尽（已创建 1 \/ 上限 1）/)
-    expect(h.teams.spawnTeammate).not.toHaveBeenCalled()
+  it('名额耗尽（capacityOf.limit）：新建前给出可行动错误', async () => {
+    const h = await makeHarness({ capacityRunning: 1, capacityLimit: 1 })
+    await expect(h.launcher.start(memberInput())).rejects.toThrow(/名额已用尽（当前占用 1 \/ 上限 1）/)
+    expect(h.runtime.startActivation).not.toHaveBeenCalled()
   })
 
-  it('成员组成签名变化：复用既有成员并给出告警（官方成员在会话内不可重建）', async () => {
+  it('成员组成签名变化：复用既有成员并给出告警（成员在会话内不可重建）', async () => {
     const h = await makeHarness()
-    h.memberRows.push({ id: 'child-existing', name: 'm-n-be-dev', role: 'teammate', status: 'inactive' })
+    h.memberRows.push({ id: 'child-existing', kind: 'child', name: 'm-n-be-dev', label: 'm-n-be-dev', activity: 'inactive' })
     await h.launcher.start(memberInput())
     h.setSignature('signature-2')
     await h.launcher.start(memberInput())
-    expect(h.logger.warn).toHaveBeenCalledWith(expect.stringContaining('但官方成员在会话内不可重建'))
+    expect(h.logger.warn).toHaveBeenCalledWith(expect.stringContaining('但成员在会话内不可重建'))
   })
 })
 
-describe('TeamMemberLauncher.memberStatusOf（成员运行态权威读源）', () => {
-  it('直接读官方 roster：命中返回官方状态，未创建返回 null', async () => {
+describe('TeamMemberLauncher.memberStatusOf（activity 投影状态缓存）', () => {
+  it('未发现返回 null；发现后按 activity 投影 status', async () => {
     const h = await makeHarness()
     expect(h.launcher.memberStatusOf('session-1', 'n-be-dev')).toBeNull()
 
-    h.memberRows.push({ id: 'child-1', name: 'm-n-be-dev', role: 'teammate', status: 'inactive' })
+    await h.launcher.start(memberInput()) // 发现阶段把 child-1 的 activity:'inactive' 缓存
     expect(h.launcher.memberStatusOf('session-1', 'n-be-dev')).toBe('inactive')
 
-    h.memberRows[0] = { id: 'child-1', name: 'm-n-be-dev', role: 'teammate', status: 'running' }
+    h.memberRows[0].activity = 'running'
+    await h.launcher.start(memberInput()) // 复用路径再次发现，刷新缓存
     expect(h.launcher.memberStatusOf('session-1', 'n-be-dev')).toBe('running')
   })
 
-  it('官方服务不可用 → null（调用方退回图判定）', async () => {
+  it('Team 面不可用 → null（调用方退回图判定）', async () => {
     const h = await makeHarness({ service: false })
     expect(h.launcher.memberStatusOf('session-1', 'n-be-dev')).toBeNull()
   })

@@ -11,7 +11,7 @@
 // 服务缺失报错、已有 Agent 复用、新建时携带父代理节点 provider/model。
 
 import { describe, expect, it } from 'vitest'
-import { CordisAgentHost, createOrGetServiceAgent } from '../../../src/host/agent/agents-host.js'
+import { CordisAgentHost, createOrGetServiceAgent, subagentsServiceLike } from '../../../src/host/agent/agents-host.js'
 import type { RootAgentLike, TurnEndInfo } from '../../../src/host/orchestrator/index.js'
 
 /** 构造一个最小 root session：0.1.1 形状（events 数组）。 */
@@ -189,5 +189,90 @@ describe('createOrGetServiceAgent（服务会话根 Agent 取/建）', () => {
     await expect(
       createOrGetServiceAgent(ctx, serviceStore([]), 'svc-1', 'session-1', { cwd: SERVICE_CWD }),
     ).rejects.toThrow(/建立失败/)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// subagentsServiceLike 能力守卫（DSH 0.3.0：创建/投递/中断三能力，不含已移除兜底）
+// ---------------------------------------------------------------------------
+
+describe('subagentsServiceLike（DSH 0.3.0 三能力守卫）', () => {
+  function ctxWith(service: unknown): never {
+    return { get: (name: string) => (name === 'subagents' ? service : undefined) } as never
+  }
+
+  it('仅 startActivation + sendMessage + interrupt 三能力齐全 → 返回服务', () => {
+    const service = { startActivation: () => {}, sendMessage: () => {}, interrupt: () => {} }
+    expect(subagentsServiceLike(ctxWith(service))).toBe(service)
+  })
+
+  it('仅含已移除的 startContinuable/queuePrompt 的旧宿主 → null（不认兜底能力）', () => {
+    const legacy = { startContinuable: () => {}, queuePrompt: () => {}, interrupt: () => {} }
+    expect(subagentsServiceLike(ctxWith(legacy))).toBeNull()
+  })
+
+  it('缺创建/投递/中断任一能力 → null', () => {
+    expect(subagentsServiceLike(ctxWith({ startActivation: () => {}, sendMessage: () => {} }))).toBeNull()
+    expect(subagentsServiceLike(ctxWith({ startActivation: () => {}, interrupt: () => {} }))).toBeNull()
+    expect(subagentsServiceLike(ctxWith({ sendMessage: () => {}, interrupt: () => {} }))).toBeNull()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// readEvents 优先路径（DSH 0.3.0；§3.1 C4-D 冲突规避决策：保留同步契约 + 新增异步增强）
+// ---------------------------------------------------------------------------
+// 官方 rc.3：SessionData.readEvents(from,to) 为首选（UP/dsh-session-data/src/data.ts:177），
+// eventAt/snapshotEvents/ownEvents 均 @deprecated（:181/:190）。因 AgentHost.latestTurnEnd
+// 契约为同步（orchestrator/seams.ts:148，由 #6 watchdog 消费，跨任务 seam 不擅改），
+// 本路新增异步 readLatestTurnEnd/readLatestRootAssistantText 作为首选增强，同步面保留降级。
+
+/** rc.3 形状：seq + readEvents(from,to)（无 eventAt/events）。 */
+function rc3Session(events: Array<Record<string, unknown>>, opts: { throw?: boolean } = {}): {
+  seq: number
+  readEvents: (from?: number, to?: number) => Promise<readonly Record<string, unknown>[]>
+} {
+  return {
+    seq: events.length,
+    readEvents: async (from = 0, to = events.length) => {
+      if (opts.throw) throw new Error('readEvents failed')
+      return events.slice(from, to)
+    },
+  }
+}
+
+describe('CordisAgentHost readEvents 优先（异步增强）', () => {
+  it('readLatestTurnEnd 用 readEvents 读到 turn/end 并翻译 blocked→error(TURN_BLOCKED)', async () => {
+    const host = hostWith(rc3Session([
+      { type: 'turn/end', time: 1000, data: { reason: { kind: 'blocked' } } },
+    ]))
+    const terminal = await (host as unknown as {
+      readLatestTurnEnd(id: string, after: number): Promise<TurnEndInfo | null>
+    }).readLatestTurnEnd('s1', 800)
+    expect(terminal?.kind).toBe('error')
+    expect((terminal as { error?: { code?: unknown } } | null)?.error?.code).toBe('TURN_BLOCKED')
+  })
+
+  it('readLatestTurnEnd：session 仅有 deprecated eventAt 时仍降级可读（兼容旧宿主）', async () => {
+    const host = hostWith(rc1Session(sampleEvents()))
+    const terminal = await (host as unknown as {
+      readLatestTurnEnd(id: string, after: number): Promise<TurnEndInfo | null>
+    }).readLatestTurnEnd('s1', 800)
+    expect(terminal).toEqual({ kind: 'error', error: { code: 'E1' } })
+  })
+
+  it('readLatestTurnEnd：readEvents 抛出时降级 null（辅助路径不影响运行）', async () => {
+    const host = hostWith(rc3Session([], { throw: true }))
+    const terminal = await (host as unknown as {
+      readLatestTurnEnd(id: string, after: number): Promise<TurnEndInfo | null>
+    }).readLatestTurnEnd('s1', 0)
+    expect(terminal).toBeNull()
+  })
+
+  it('readLatestRootAssistantText：用 readEvents 读到最新 assistant/message 文本', async () => {
+    const host = hostWith(rc3Session(sampleEvents()))
+    const text = await (host as unknown as {
+      readLatestRootAssistantText(id: string, after: number): Promise<string | null>
+    }).readLatestRootAssistantText('s1', 800)
+    expect(text).toBe('执行者产出')
   })
 })

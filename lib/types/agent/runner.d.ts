@@ -6,7 +6,7 @@ import { type ReactGuardBridge } from './guards.js';
 import type { ModelSelectionSetup } from './model-selection.js';
 import type { ChildPromptSetup } from './prompt-setup.js';
 import type { ChildToolFilterSetup } from './child-tool-filter.js';
-import type { AgentTeamsServiceLike } from '../team/index.js';
+import type { TeamRuntimeLike } from '../team/index.js';
 /** 子代理复用键：sessionId + flowId + nodeId（跨会话同 id 工作流各自独立）。 */
 export declare function childKey(sessionId: string, flowId: string, nodeId: string): string;
 /**
@@ -31,35 +31,50 @@ export declare function detectSubagentProvider(service: SubagentsServiceLike): s
  * 返回的角色文本会纳入子代理签名：文件改动 → 内容变 → 签名变 → 重建子代理 → 自动重载。
  */
 export declare function resolveRolePrompt(node: RoleNode): Promise<string>;
-/** agents 服务最小结构（注册表；roots 供工具可见集枚举）。 */
+/**
+ * agents 服务最小结构（注册表）。
+ * 【DSH 0.3.0 取证】`roots()` 已从 AgentRegistry 彻底移除（UP/dsh-agent/src/index.ts:656
+ * 只有 list()）；存活根枚举改 `list()`。保留 `list?()` 为可选以兼容 fake / 旧宿主降级。
+ */
 export interface AgentsServiceLike {
     get(id: string): unknown;
-    roots?(): unknown[];
+    list?(): unknown[];
 }
-/** 0.2.1+ 子代理激活请求：request 已移除 persona/toolFilter，新增 cwd/agentPreset（本插件不消费）。 */
+/**
+ * DSH 0.3.0 子代理激活请求（顶层化）。
+ * 【官方依据】`SubagentActivationSpec extends Omit<SubagentStartRequest,'label'|'signal'>`
+ * （UP/dsh-subagent/src/types.ts:37-54）；`SubagentStartRequest` 的 `prompt`/`parent`/
+ * `agentOptions`/`cwd`/`agentPreset` 均为顶层字段（:152-199），**无 request 包装层**。
+ * `parent` 必须是 `agents.get(id)` 返回的同一 live Agent 对象——startActivation 内部强校验
+ * `ctx.get('agents').get(spec.parent.id) !== spec.parent` 即抛 `UNAUTHORIZED`（index.ts:283-285）。
+ * 工具白名单不进请求（官方不接受 toolFilter），由 host 在 agent/created 窗口自装 restrict（C4-E）。
+ */
 export interface SubagentActivationSpecLike {
     provider: string;
     label: string;
-    request: {
-        prompt: Array<{
-            type: 'text';
-            text: string;
-        }>;
-        parent: unknown;
-        agentOptions?: {
-            provider?: string;
-            model?: string;
-        };
+    prompt: Array<{
+        type: 'text';
+        text: string;
+    }>;
+    /** 精确 live 父 Agent（agents.get(sessionId) 同一对象引用）。 */
+    parent: unknown;
+    agentOptions?: {
+        provider?: string;
+        model?: string;
     };
     signal: AbortSignal;
     /**
-     * parent = 完成后向父代理发结算通知（与 0.2.0 startContinuable 的 notifySettlement
-     * 语义等价）；caller = 只把结果交给调用方。插件的编排回写依赖 subagent/end，
-     * 选 parent 保持旧行为。
+     * parent = 完成后向父代理发结算通知（父代理经 subagent/end 观察，编排回写依赖它）；
+     * caller = 只把结果交给调用方。插件选 parent 保持既有行为。
      */
     delivery: 'parent' | 'caller';
 }
-/** ≤0.2.0 可延续子代理创建请求（旧宿主兜底面；0.2.1 已移除 startContinuable）。 */
+/**
+ * 旧宿主兜底面（≤0.2.0 `startContinuable`）——**DSH 0.3.0 已移除该公开方法**
+ * （UP/dsh-subagent/src/index.ts 全文无 startContinuable）。保留此类型仅为兼容既有测试
+ * fake 与声明历史；生产路径不再调用，能力守卫也不认它。
+ * @deprecated 仅测试/历史用途，生产路径禁用（无 // fallback 语义——已彻底移除）。
+ */
 export interface SubagentContinuableSpecLike {
     provider: string;
     label: string;
@@ -94,7 +109,7 @@ export interface SubagentsServiceLike {
         childId: string;
         messageId?: unknown;
     }>;
-    /** 相邻 Agent 投递（live 父 Agent → direct child 派发下一回合）；0.1.5 起唯一推荐通道。 */
+    /** 相邻 Agent 投递（live 父 Agent → direct child 派发下一回合）；官方公开唯一投递通道（index.ts:384）。 */
     sendMessage?(sender: unknown, targetId: string, content: Array<{
         type: 'text';
         text: string;
@@ -102,23 +117,28 @@ export interface SubagentsServiceLike {
         signal?: AbortSignal;
     }): Promise<unknown>;
     /**
-     * host 协议投递（distinct child turn，durable host source）；**旧宿主兼容兜底**。
-     * 【取证】当前官方公开 `SubagentRuntime`（dsh-subagent/lib/types/index.d.ts）只暴露
-     * `startContinuable` / `sendMessage` / `interrupt` / `getProvider` / `list` / `drain*`——
-     * `queuePrompt` 仅存在于内部 continuation manager（同包 continuation.d.ts，经符号键方法转发），
-     * 故该分支在新宿主上不可达，仅作旧宿主降级路径保留（缺失时 deliverReuse 给出明确错误）。
+     * 尽力中断当前回合（同步签名 interrupt(target, authority)；保留会话，index.ts:408）。
+     * 【DSH 0.3.0】authority 仅 `{kind:'user'}` 或 `{kind:'ancestor',agent}`（types.ts:89-91），
+     * 无 `parentSessionId` 字段。保留 sessionId 形参仅兼容 NodeRunner 调用方签名，不再使用。
      */
+    interrupt?(childId: string, authority: {
+        kind: 'user';
+    } | {
+        kind: 'ancestor';
+        agent: unknown;
+    }): unknown;
+    /** provider 按名探测（探测 provider 是否注册；未注册返回 undefined）。 */
+    getProvider?(name: string): unknown;
+    /** 旧宿主兜底（≤0.2.0）：DSH 0.3.0 已移除，生产路径不再调用；仅测试历史 fake 可选保留。 */
+    startContinuable?(spec: SubagentContinuableSpecLike): Promise<{
+        childId: string;
+        messageId?: unknown;
+    }>;
+    /** 旧宿主兜底（queuePrompt）：DSH 0.3.0 已移除，生产路径不再调用；仅测试历史 fake 可选保留。 */
     queuePrompt?(parent: unknown, childId: string, content: Array<{
         type: 'text';
         text: string;
     }>, source?: unknown, signal?: AbortSignal): Promise<unknown>;
-    /** 尽力中断当前回合（同步签名 interrupt(target, authority)；保留会话）。 */
-    interrupt?(childId: string, authority: {
-        kind: 'user';
-        parentSessionId: string;
-    }): unknown;
-    /** provider 按名探测（探测 provider 是否注册；未注册返回 undefined）。 */
-    getProvider?(name: string): unknown;
 }
 /** agentPresets 服务最小结构（官方 preset standing scope 解析）。 */
 export interface AgentPresetsServiceLike {
@@ -178,7 +198,7 @@ export interface ToolsView {
  * 真实工具视图适配：并集 = 全局层 ∪ 每个存活 agent 的 scope 视图 ∪ 每个 agent
  * preset 的 standing scope 视图（旧项目 allToolsSchemas 同构移植）。
  * 历史坑注释（旧项目复盘）：scope key 必须是 agent 对象本身，不是 agent.ctx
- * （Cordis Context）——schemas(scope) 按 scope key 查找，传错必然只能看到全局层。
+ * （Cordis Context）——getAll(scope) 按 scope key 查找，传错必然只能看到全局层。
  */
 export declare class CordisToolsView implements ToolsView {
     private readonly ctx;
@@ -230,10 +250,10 @@ export interface NodeAgentRunnerDeps {
     /** subagents 服务惰性解析（调用时求值）。 */
     subagents: () => SubagentsServiceLike | null;
     /**
-     * 官方 Agent Team 服务惰性解析（Team 成员路径用）。
-     * 返回 null 表示官方团队未挂载：成员节点降级为普通可延续子代理（协作通信走 wf_send_message）。
+     * Team 运行时面惰性解析（Team 成员路径用；rc.3 下沉到 ctx.subagents 原语）。
+     * 返回 null 表示 Team 能力不可用：成员节点降级为普通可延续子代理（协作走 wf_send_message）。
      */
-    teams: () => AgentTeamsServiceLike | null;
+    teams: () => TeamRuntimeLike | null;
     /**
      * 官方 Team 会话级成员名额上限（部署层 agent-team.maxMembers 的镜像）。
      * 官方语义是「本团队累计创建过的 teammate 数（含失败的）」；新建成员前用它预检，
@@ -301,15 +321,11 @@ export declare class NodeAgentRunner implements NodeRunner {
      *  `childScopeDisposers` 管理（见 visual-workflow-host.ts），runner 不再持有。 */
     dispose(): void;
     /**
-     * 复用子代理的下一回合派发：0.1.2 起 SubagentRuntime 已移除 rc.2 的 followup，改为相邻
-     * Agent 通道。优先 sendMessage（免自定义 source：sender 即 live 父代理，来源由服务派生）；
-     * 次选 queuePrompt（host distinct turn，**旧宿主兼容路径**：当前官方公开 runtime 已无该通道，
-     * 见 SubagentsServiceLike.queuePrompt 取证；其 source/signal 为必填，故仅作兜底）。
+     * 复用子代理的下一回合派发：官方公开唯一通道 sendMessage(sender,targetId,content,{signal})
+     * （UP/dsh-subagent/src/index.ts:384，sender 即 live 父代理，来源由服务派生）。
      *
-     * 【0.1.5-rc.1 取证】官方 SubagentRuntime **没有** followup 方法
-     * （dsh-subagent/lib/types/index.d.ts：startContinuable/sendMessage/interrupt/
-     * drainContinuableDescendants/drainContinuableChildren/listChildren/listDescendants/
-     * prompt/interruptByParent/registerProvider/getProvider/list/start），故不再设 followup 回退。
+     * 【DSH 0.3.0 取证】queuePrompt 已从公开 SubagentRuntime 移除，followup 亦不存在
+     * （index.ts 方法表无这两者）；兜底分支删除。sendMessage 缺席即明确报错，不静默降级。
      */
     private deliverReuse;
     /**

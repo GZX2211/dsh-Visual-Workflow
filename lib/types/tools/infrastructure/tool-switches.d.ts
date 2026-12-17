@@ -59,12 +59,15 @@ export declare class ToolSwitchStore {
      *   - name 必须非空且非官方保留传输名 run_code（该名永远不可关闭）；
      *   - disabled=true 加入关闭清单；false 移出；
      *   - 原子落盘后刷新内存快照（全局过滤即时生效）。
+     * 保留名在此处也硬拦截（BUG-7）：API 端点已拦一层，但存储是唯一权威快照，
+     * 绕过端点的调用方同样不得把官方自动注入的传输名写进关闭清单。
      * @returns 更新后的完整关闭清单。
      */
     setDisabled(name: string, disabled: boolean): Promise<string[]>;
     /**
      * 批量设置一组工具的开关状态（幂等；组合管理「标签一键开关」用）：
      *   - 空名/空白名直接忽略（不报错——批量场景逐个校验收敛为「有效集合」）；
+     *   - 官方保留传输名 run_code 同样忽略（与端点层 skipped 语义一致，双层防线）；
      *   - disabled=true 全部加入关闭清单；false 全部移出；
      *   - 单次原子落盘（与单工具 setDisabled 同一把锁），成功后一次性刷新内存快照。
      * @returns 更新后的完整关闭清单。

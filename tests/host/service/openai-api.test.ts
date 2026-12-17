@@ -244,6 +244,63 @@ describe('OpenAiApi.runChat', () => {
     expect(result).toMatchObject({ status: 'completed', text: '你好，世界' })
   })
 
+  it('C5-C：readEvents 提供增量事件时 SSE 流正确推送且终态判定正确', async () => {
+    const h = makeHarness()
+    const events = [
+      { type: 'turn/start', data: {} },
+      { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '你好，' }] } } },
+      { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '你好，世界' }] } } },
+      { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+    ]
+    // rc.3 首选：session.readEvents(from, toExclusive) 异步返回事件切片；无 eventAt。
+    // seq=0 + events 仅作长度源（与既有流式用例同构）；readEvents 是否存在由 spy 证明被优先选用。
+    const readEvents = vi.fn(async (from?: number, to?: number) => events.slice(from ?? 0, to))
+    const agent = { followup() {}, session: { seq: 0, events, readEvents } }
+    const api = new OpenAiApi({
+      store: h.store as never,
+      orchestrator: h.orchestrator as never,
+      serviceId: 'svc-1',
+      apiKey: null,
+      maxConcurrent: 50,
+      resolveSession: async () => 'session-1',
+      ensureRootAgent: async () => ({ agent }),
+      sweep: async () => {},
+      pollMs: 1,
+    })
+    const deltas: string[] = []
+    const result = await api.runChat({ userId: 'user-1', question: 'q', stream: true }, (delta) => deltas.push(delta))
+    expect(deltas).toEqual(['你好，', '世界'])
+    expect(result).toMatchObject({ status: 'completed', text: '你好，世界' })
+    expect(readEvents).toHaveBeenCalledWith(0, events.length)
+  })
+
+  it('C5-C：仅 eventAt 的旧 session 仍可降级读取（不回归）', async () => {
+    const h = makeHarness()
+    const events = [
+      { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '旧宿主' }] } } },
+      { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+    ]
+    // 旧宿主：仅 eventAt，无 readEvents —— 应降级读取，不抛错、不回归。
+    const eventAt = vi.fn((i: number) => events[i])
+    const agent = { followup() {}, session: { seq: 0, events, eventAt } }
+    const api = new OpenAiApi({
+      store: h.store as never,
+      orchestrator: h.orchestrator as never,
+      serviceId: 'svc-1',
+      apiKey: null,
+      maxConcurrent: 50,
+      resolveSession: async () => 'session-1',
+      ensureRootAgent: async () => ({ agent }),
+      sweep: async () => {},
+      pollMs: 1,
+    })
+    const deltas: string[] = []
+    const result = await api.runChat({ userId: 'user-1', question: 'q', stream: true }, (delta) => deltas.push(delta))
+    expect(deltas).toEqual(['旧宿主'])
+    expect(result).toMatchObject({ status: 'completed', text: '旧宿主' })
+    expect(eventAt).toHaveBeenCalled()
+  })
+
   it('run 终态 failed → error 描述', async () => {
     const h = makeHarness({ status: 'failed' })
     const result = await h.api.runChat({ userId: 'user-1', question: 'q', stream: false })

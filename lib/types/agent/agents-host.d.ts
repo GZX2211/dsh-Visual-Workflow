@@ -32,12 +32,20 @@ export declare class CordisAgentHost implements AgentHost {
      */
     latestTurnEnd(sessionId: string, afterMs: number): TurnEndInfo | null;
     /**
+     * DSH 0.3.0 首选异步终态读取：优先 `session.readEvents`（agent/created 之外的辅助路径增强）。
+     * 同步 `latestTurnEnd` 契约保留给 #6 watchdog；本方法供可 await 的消费方（未来集成）使用，
+     * 不改动 orchestrator seam（R4 跨任务接口变更须管理者仲裁）。
+     */
+    readLatestTurnEnd(sessionId: string, afterMs: number): Promise<TurnEndInfo | null>;
+    /**
      * 最近一条父代理 assistant/message 文本（afterMs 之后；无则 null）。
      * 官方 dsh-agent-loop 每步结束追加 assistant/message 事件（{ turn, step, message }，
      * message.content 为 ContentBlock[]）——取事件流中时间 >= afterMs 的最后一条
      * assistant/message 的 text 块拼接（执行者模式回写父代理节点输出用）。
      */
     latestRootAssistantText(sessionId: string, afterMs: number): string | null;
+    /** DSH 0.3.0 首选异步文本读取：优先 session.readEvents；消费方需 await。 */
+    readLatestRootAssistantText(sessionId: string, afterMs: number): Promise<string | null>;
     childRunning(childId: string): boolean;
 }
 /**
@@ -61,5 +69,12 @@ export declare function createOrGetServiceAgent(ctx: Context, store: FlowStore, 
 }>;
 /** agents 服务惰性解析（节点子代理执行引擎用；与 CordisAgentHost 同一官方服务）。 */
 export declare function agentsServiceLike(ctx: Context): AgentsServiceLike | null;
-/** subagents 服务惰性解析（子代理创建/相邻投递/中断/provider 探测使用面）。 */
+/**
+ * subagents 服务惰性解析（子代理创建/相邻投递/中断/provider 探测使用面）。
+ *
+ * 【DSH 0.3.0 取证】能力守卫只认三项公开能力：startActivation（创建，index.ts:260/275）、
+ * sendMessage（相邻投递，:384）、interrupt（中断，:408）。已移除的 startContinuable/
+ * queuePrompt 不再作为可用性判据——仅有旧方法的宿主判为不可用（由调用方降级/报错），
+ * 避免把失效兜底面当成可用。
+ */
 export declare function subagentsServiceLike(ctx: Context): SubagentsServiceLike | null;

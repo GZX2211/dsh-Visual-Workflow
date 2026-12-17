@@ -118,6 +118,45 @@ describe('CordisSessionProvider.createSession 预设装配', () => {
       provider.createSession({ agentPreset: 'standard' }),
     ).rejects.toThrow(/agents 服务不支持创建会话/)
   })
+
+  it('C5-D：setup 返回 void（不返回 mount 结果），避免官方 agent 工厂 commit() 抛错', async () => {
+    // rc.3 AgentSetup 约定：`(await setup?.(ctx))?.commit()`——setup 若返回 mount 的 preset
+    // 对象（无 commit）会抛 `commit is not a function`。此处显式固化：调用 setup 后恒为 undefined。
+    const agents = fakeAgents()
+    const presets = fakePresets({ id: 'standard-v2' })
+    const provider = new CordisSessionProvider(fakeCtx({ agents: agents.service, agentPresets: presets.service }))
+    await provider.createSession({ agentPreset: 'custom' })
+    const setup = agents.calls[0].setup as (ctx: unknown) => Promise<unknown> | void
+    expect(typeof setup).toBe('function')
+    const returned = await setup({ marker: 'agent-ctx' })
+    expect(returned).toBeUndefined()
+    // 挂载仍真实发生（void 不是「没挂载」）
+    expect(presets.calls.mount).toEqual([{ agentCtx: { marker: 'agent-ctx' }, id: 'standard-v2' }])
+  })
+
+  it('C5-D：resolve 得到的 preset id 写入 agents.create 的 meta（SessionData 拆分后 header 来源）', async () => {
+    // rc.3 cwd/parentSession/origin/agentPreset 归属 session.header（UP/dsh-session/src/types.ts:97-147）。
+    // createSession 只经 meta 传递可解析的 preset id 与显式 cwd，不传已移除的顶层字段。
+    const agents = fakeAgents()
+    const presets = fakePresets({ id: 'standard-resolved' })
+    const provider = new CordisSessionProvider(fakeCtx({ agents: agents.service, agentPresets: presets.service }))
+    await provider.createSession({ agentPreset: 'alias', cwd: 'D:\\resolved' })
+    expect(agents.calls[0].meta).toEqual({ cwd: 'D:\\resolved', agentPreset: 'standard-resolved' })
+    expect(agents.calls[0]).not.toHaveProperty('parentAgent')
+    expect(agents.calls[0]).not.toHaveProperty('ownerAgent')
+  })
+
+  it('C5-D：sessionCwdResolver 从 session.header.cwd 读取（SessionData 拆分后唯一存放处）', async () => {
+    // 无顶层 cwd，仅 header.cwd：必须命中；顶层 cwd 与 header 冲突时以 header 为准。
+    const resolver = sessionCwdResolver(fakeCtx({
+      sessions: {
+        get: (id: string) => id === 's-h'
+          ? ({ header: { cwd: 'D:\\from-header' }, cwd: 'D:\\from-top' } as unknown as { header?: { cwd?: unknown } })
+          : undefined,
+      },
+    }))
+    await expect(resolver('s-h')).resolves.toBe('D:\\from-header')
+  })
 })
 
 describe('sessionCwdResolver 会话工作目录解析（0.1.5-rc.1 适配）', () => {

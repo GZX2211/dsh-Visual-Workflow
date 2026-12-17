@@ -1,11 +1,12 @@
 // src/host/team/service.ts
 //
-// 官方 Agent Team 服务解析（运行时守卫）；能力缺失返回 null，由调用方决定降级语义。
+// Team 运行时守卫与成员查找（DSH 0.3.0 rc.3）。
 //
-// 为什么需要守卫而不是直接调用：官方 Team 包是独立挂载的实验性插件，部署可能未启用；
-// 未启用时 Team 节点必须能回退到插件的既有协作路径，而不是整体失败。
+// 官方 AgentTeam 创建/通信/名册/等待 API 已全部移除；Team 能力面下沉到 ctx.subagents。
+// 能力守卫只认 subagents 原语，缺失返回 null 由调用方降级；成员查找兼容 SubagentListEntry
+// 的 name/label 字段并把 activity 投影到 status。
 
-import type { AgentTeamsServiceLike, TeamMemberViewLike } from './types.js'
+import type { SubagentListEntryLike, TeamMemberViewLike, TeamRuntimeLike } from './types.js'
 
 /** 最小 ctx 形状（只消费 get；与宿主 ctx 结构兼容）。 */
 export interface ContextLike {
@@ -13,39 +14,69 @@ export interface ContextLike {
 }
 
 /**
- * 解析官方 Team 服务（`ctx.agentTeams`）。
+ * 解析 Team 运行时面（`ctx.subagents`，rc.3 接管 Team 创建/通信/中断）。
  *
- * 判定条件：三个能力齐全（创建成员 / 读取成员 / 投递消息）——缺任一都不足以完成
- * 「启动团队 + 复用派发」的完整语义，按不可用处理更安全（调用方回退旧路径）。
- *
- * @param ctx - 宿主上下文。
- * @returns 收窄后的服务结构；不可用时 null。
+ * 判定条件：三个公开原语齐全——`startActivation`（创建）/`sendMessage`（投递）/
+ * `interrupt`（中断，UP/dsh-subagent/src/index.ts:260/384/408）。仅含已移除的
+ * `spawnTeammate`/`listMembers`/`sendMessage` 旧三能力的宿主恒判不可用（调用方降级）。
+ * 其余能力（rootOf/capacityOf/resolveName/listDescendants）为 rc.3 公开面但非守卫必需，
+ * 由调用点在需要时安全使用。
  */
-export function agentTeamsServiceLike(ctx: ContextLike): AgentTeamsServiceLike | null {
-  const service: unknown = ctx.get('agentTeams')
+export function teamRuntimeLike(ctx: ContextLike): TeamRuntimeLike | null {
+  const service: unknown = ctx.get('subagents')
   if (service === null || typeof service !== 'object') return null
-  const candidate = service as Partial<AgentTeamsServiceLike>
+  const candidate = service as Partial<TeamRuntimeLike>
   if (
-    typeof candidate.spawnTeammate !== 'function'
-    || typeof candidate.listMembers !== 'function'
+    typeof candidate.startActivation !== 'function'
     || typeof candidate.sendMessage !== 'function'
+    || typeof candidate.interrupt !== 'function'
   ) {
     return null
   }
-  return service as AgentTeamsServiceLike
+  return service as TeamRuntimeLike
+}
+
+/**
+ * 把 SubagentListEntry 递归目录行投影为成员视图（rc.3 无 role/status 字段，
+ * 由 activity 派生 status；kind='diagnostic' 行不是可寻址成员，跳过）。
+ * 兼容旧 TeamMemberViewLike 行（已带 status/role）原样返回。
+ */
+export function projectMemberView(entry: SubagentListEntryLike): TeamMemberViewLike | null {
+  if (entry === null || typeof entry !== 'object') return null
+  if (entry.kind === 'diagnostic') return null
+  const legacy = entry as unknown as TeamMemberViewLike
+  if (legacy.status !== undefined && legacy.role !== undefined && typeof legacy.name === 'string') {
+    return legacy
+  }
+  const name = String(entry.name ?? entry.label ?? entry.id ?? '')
+  if (!name) return null
+  return {
+    id: String(entry.id ?? ''),
+    name,
+    role: 'teammate',
+    status: entry.activity === 'running' ? 'running' : 'inactive',
+    ...(entry.label ? { description: entry.label } : {}),
+  }
 }
 
 /**
  * 在成员清单中按名字查已有成员（纯函数）。
  *
- * 用途：判定本次是否需要创建——官方成员名永久不可复用，已存在的同名成员只能复用
- * （重新派发任务），再创建会直接失败。
- *
- * @param members - `listMembers` 结果（含 Lead 伪行，按名字匹配不会命中 Lead 的 "lead"）。
- * @param name - 目标成员名。
- * @returns 命中的成员行；不存在返回 undefined。
+ * 名字匹配兼容 `name` 与 `label` 两个字段：官方 rc.3 用 `name`（模型可见、可为斜杠路径）
+ * 与 `label`（创建时持久标签），插件派生的成员名恒作 label 传入，故两者都可命中。
+ * 返回的成员视图 status 由 activity 投影（'running'→running，其余 inactive）。
  */
-export function findMemberByName(members: readonly TeamMemberViewLike[] | undefined, name: string): TeamMemberViewLike | undefined {
+export function findMemberByName(
+  members: readonly (SubagentListEntryLike | TeamMemberViewLike)[] | undefined,
+  name: string,
+): TeamMemberViewLike | undefined {
   if (!Array.isArray(members)) return undefined
-  return members.find((member) => String(member?.name ?? '') === name)
+  for (const raw of members) {
+    const view = projectMemberView(raw as SubagentListEntryLike)
+    if (!view) continue
+    // name 命中，或原始 label 命中（name 为斜杠路径时 label 才是派生的成员名）
+    const rawLabel = String((raw as SubagentListEntryLike).label ?? '')
+    if (view.name === name || rawLabel === name) return view
+  }
+  return undefined
 }

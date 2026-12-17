@@ -152,12 +152,13 @@ export declare class VisualWorkflowHost extends Service {
     /** 父代理空闲时唤醒投递（wf_send_message 投递缝；转发至 agents 适配）。 */
     followupRoot(agent: RootAgentLike, message: RootInjectedMessage): void;
     /**
-     * 官方 Team 成员投递（wf_send_message 的成员通道）：按官方成员名寻址，直接调用官方
-     * Team 服务。
+     * Team 成员投递（wf_send_message 的成员通道）：按成员名经 subagents 原语寻址。
      *
-     * 为什么不走官方 send_message 工具：工具通道可被全局工具开关关闭（插件默认关闭官方
-     * send_message），而成员间通信必须继续可用；宿主直接调用官方服务不经过工具注册与
-     * 开关，因此不受影响。
+     * DSH 0.3.0：`resolveName(parent,name,signal)` 把成员名解析为 SessionId，再
+     * `sendMessage(parent,targetId,content,{signal})` 投递（UP/dsh-subagent/src/index.ts:347/384）。
+     * 不再调用已删除的 ctx.agentTeams；signal 缺省给永不中止信号（投递即刻返回）。
+     *
+     * 为什么不走官方 send_message 工具：工具通道可被全局工具开关关闭，而成员间通信必须可用。
      */
     sendToTeammate(parent: RootAgentLike, memberName: string, content: unknown[], options: {
         signal?: AbortSignal;

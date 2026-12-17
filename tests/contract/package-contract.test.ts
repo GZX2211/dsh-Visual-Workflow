@@ -110,10 +110,11 @@ describe('T-001 包契约（dsh 元数据）', () => {
     expect(pkg.dsh?.client?.inject).not.toContain('@deepseek-ai/dsh-client-runtime')
   })
 
-  it('engines.dsh 声明 0.2.1-rc.2 起的兼容范围（官方优先按 engines.dsh 判定）', () => {
-    // 0.2.1 移除了 startContinuable、Agent Team 身份提示迁移为 team:identity context；
-    // 插件按 0.2.1 面适配，因此下限从 0.2.1-rc.2 起，覆盖 0.2.x 后续补丁/预发布。
-    expect(pkg.engines?.dsh).toBe('>=0.2.1-rc.2 <0.3.0')
+  it('engines.dsh 声明 0.3.0-rc.3 起的兼容范围（官方优先按 engines.dsh 判定）', () => {
+    // 0.3.0 移除了 agent-loop 工厂/声明式 agents、工具 schemas/roots、Team 三 API 等；
+    // 插件按已确证的 0.3.0-rc.3 源码适配，下界取 0.3.0-rc.3（更早预发布存在 API 差异，
+    // 不承诺兼容），上界沿用次版本开区间 <0.4.0（0.4.x 属下一 breaking，未验证）。
+    expect(pkg.engines?.dsh).toBe('>=0.3.0-rc.3 <0.4.0')
   })
 })
 

@@ -52,18 +52,43 @@ function sessionEventLengthOf(session: unknown): number {
   return viaEvents
 }
 
-/** 读取第 index 个会话事件：优先 eventAt(index)（0.1.2）；越界/缺失返回 undefined。 */
+/**
+ * 读取第 index 个会话事件：eventAt(index) 仅为旧宿主降级路径（rc.3 已 deprecated，
+ * UP/dsh-session-data/src/data.ts:186）；越界/缺失返回 undefined。
+ * // fallback：此处 eventAt 是显式降级兜底，首选路径为 sessionEventsInRange 的 readEvents。
+ */
 function sessionEventAt(session: unknown, index: number): unknown {
   if (!session || typeof session !== 'object') return undefined
   const s = session as { eventAt?: (i: number) => unknown; events?: unknown[] }
   if (typeof s.eventAt === 'function') {
     try {
-      return s.eventAt(index)
+      return s.eventAt(index) // fallback: 旧宿主降级，rc.3 首选 readEvents
     } catch {
       return undefined // 越界/校验失败：按无事件处理
     }
   }
   return Array.isArray(s.events) ? s.events[index] : undefined
+}
+
+/**
+ * 读取 [from, toExclusive) 区间的会话事件切片。
+ * rc.3 首选 session.readEvents(from,toExclusive)（异步，UP/dsh-session-data/src/data.ts:171）；
+ * 仅 eventAt/events 的旧宿主降级逐条读取（见 sessionEventAt 的 // fallback 标注）。
+ */
+async function sessionEventsInRange(session: unknown, from: number, toExclusive: number): Promise<unknown[]> {
+  if (!session || typeof session !== 'object') return []
+  const s = session as { readEvents?: (from?: number, toExclusive?: number) => Promise<unknown> }
+  if (typeof s.readEvents === 'function') {
+    try {
+      const slice = await s.readEvents(from, toExclusive)
+      if (Array.isArray(slice)) return slice
+    } catch {
+      // readEvents 失败 → 降级逐条读取（旧宿主/fake 兼容，不抛错）
+    }
+  }
+  const out: unknown[] = []
+  for (let index = from; index < toExclusive; index += 1) out.push(sessionEventAt(session, index))
+  return out
 }
 
 /** 轮询间隔（流式增量刷新/终态检测）。 */
@@ -321,11 +346,12 @@ export class OpenAiApi {
         // （稳定语义 client_closed 丢失）。事件处理与终态返回之间无 await，故两次判定已覆盖整轮。
         if (isAborted()) await throwClientClosed()
         const eventLength = sessionEventLengthOf(agentLike.session)
-        for (let index = baseSeq; index < eventLength; index += 1) {
-          const event = sessionEventAt(agentLike.session, index) as { type?: unknown; data?: { message?: { content?: unknown } } } | null
-          if (!event) continue
-          if (event.type === 'assistant/message' && event.data?.message?.content !== undefined) {
-            const joined = extractText(event.data.message.content)
+        const events = await sessionEventsInRange(agentLike.session, baseSeq, eventLength)
+        for (const event of events) {
+          const typed = event as { type?: unknown; data?: { message?: { content?: unknown } } } | null
+          if (!typed) continue
+          if (typed.type === 'assistant/message' && typed.data?.message?.content !== undefined) {
+            const joined = extractText(typed.data.message.content)
             if (joined && joined !== text) {
               const delta = joined.startsWith(text) ? joined.slice(text.length) : joined
               text = joined

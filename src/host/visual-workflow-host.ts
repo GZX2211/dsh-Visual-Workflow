@@ -33,7 +33,7 @@ import {
   type ChildPromptState,
 } from './agent/index.js'
 import { systemLanguageOf, type SettingsServiceLike } from './system-language.js'
-import { agentTeamsServiceLike } from './team/index.js'
+import { teamRuntimeLike } from './team/index.js'
 import { listAgentPresets, listEcosystemModels } from './ecosystem-directory.js'
 import {
   ToolSwitchStore,
@@ -168,9 +168,9 @@ export class VisualWorkflowHost extends Service {
       store: this.store,
       agents: () => agentsServiceLike(ctx),
       subagents: () => subagentsServiceLike(ctx),
-      // 官方 Agent Team 服务（Team 成员路径）；未挂载时返回 null，成员降级为普通子代理
-      teams: () => agentTeamsServiceLike(ctx),
-      // 官方会话级成员名额上限的镜像（新建成员前预检；须与部署层 agent-team.maxMembers 同步）
+      // Team 运行时面（rc.3 下沉到 ctx.subagents 原语）；不可用返回 null，成员降级为普通子代理
+      teams: () => teamRuntimeLike(ctx),
+      // 官方 capacityOf(root).limit 优先；此处为 config 镜像兜底（新建成员前预检）
       teamMemberLimit: config.teamMemberLimit,
       toolsView: new CordisToolsView(ctx),
       // 全局关闭工具快照：取值前先跨进程刷新（ensureFresh）——模式二服务进程是 fork 的
@@ -413,16 +413,13 @@ export class VisualWorkflowHost extends Service {
       throw new Error('subagents 服务不可用，无法冷恢复目标子代理')
     }
     const blocks = (Array.isArray(content) ? content : []) as Array<{ type: 'text'; text: string }>
-    // 0.1.5-rc.1 适配：SubagentRuntime 的 followup（rc.2 面）早已移除，官方现无该方法。
-    // sendMessage（live 父 → direct child）为首选；queuePrompt（host distinct turn，
-    // 0.1.5 其 source/signal 为必填，属旧版兼容兜底）仅在 sendMessage 缺失时使用。
+    // DSH 0.3.0：sendMessage（live 父 → direct child）为官方唯一投递通道（index.ts:384）；
+    // followup/queuePrompt 均已移除，兜底分支删除。options.source 保留仅为调用方兼容，不再使用。
+    void options.source
     if (typeof subagents.sendMessage === 'function') {
       return subagents.sendMessage(parent, childId, blocks, options.signal ? { signal: options.signal } : {})
     }
-    if (typeof subagents.queuePrompt === 'function') {
-      return subagents.queuePrompt(parent, childId, blocks, options.source, options.signal)
-    }
-    throw new Error('subagents 服务不支持协作投递（缺少 sendMessage/queuePrompt）')
+    throw new Error('subagents 服务不支持协作投递（缺少 sendMessage）')
   }
 
   /** 父代理空闲时唤醒投递（wf_send_message 投递缝；转发至 agents 适配）。 */
@@ -431,12 +428,13 @@ export class VisualWorkflowHost extends Service {
   }
 
   /**
-   * 官方 Team 成员投递（wf_send_message 的成员通道）：按官方成员名寻址，直接调用官方
-   * Team 服务。
+   * Team 成员投递（wf_send_message 的成员通道）：按成员名经 subagents 原语寻址。
    *
-   * 为什么不走官方 send_message 工具：工具通道可被全局工具开关关闭（插件默认关闭官方
-   * send_message），而成员间通信必须继续可用；宿主直接调用官方服务不经过工具注册与
-   * 开关，因此不受影响。
+   * DSH 0.3.0：`resolveName(parent,name,signal)` 把成员名解析为 SessionId，再
+   * `sendMessage(parent,targetId,content,{signal})` 投递（UP/dsh-subagent/src/index.ts:347/384）。
+   * 不再调用已删除的 ctx.agentTeams；signal 缺省给永不中止信号（投递即刻返回）。
+   *
+   * 为什么不走官方 send_message 工具：工具通道可被全局工具开关关闭，而成员间通信必须可用。
    */
   async sendToTeammate(
     parent: RootAgentLike,
@@ -444,15 +442,12 @@ export class VisualWorkflowHost extends Service {
     content: unknown[],
     options: { signal?: AbortSignal },
   ): Promise<unknown> {
-    const teams = agentTeamsServiceLike(this.ctx)
-    if (!teams) throw new Error('官方 Team 服务不可用，无法投递消息给成员')
+    const runtime = teamRuntimeLike(this.ctx)
+    if (!runtime) throw new Error('Team 运行时面（subagents）不可用，无法投递消息给成员')
     const blocks = (Array.isArray(content) ? content : []) as Array<{ type: 'text'; text: string }>
-    // 官方投递请求要求 signal 必填；调用方缺省时给一个永不中止的信号（投递本身即刻返回）
-    return teams.sendMessage(parent as never, {
-      target: memberName,
-      content: blocks,
-      signal: options.signal ?? new AbortController().signal,
-    })
+    const signal = options.signal ?? new AbortController().signal
+    const targetId = await runtime.resolveName(parent as never, memberName, signal)
+    return runtime.sendMessage(parent as never, targetId, blocks, { signal })
   }
 
   /** 数据根目录（数据工具索引落盘位置）。 */

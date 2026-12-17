@@ -15,7 +15,7 @@ export declare class CatalogEndpoints extends VisualWorkflowApiBase {
     pluginCatalog(args: {
         sessionId?: unknown;
     }): Promise<unknown>;
-    /** 全部可见工具 schema（全局层 ∪ 存活 root agent ∪ preset standing scope）。 */
+    /** 全部可见工具 schema（全局层 ∪ 存活 agent scope ∪ preset standing scope）。 */
     private allToolSchemas;
     /**
      * MCP 服务器卡片描述（两种传输的中/英文案）。
