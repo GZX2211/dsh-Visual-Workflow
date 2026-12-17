@@ -88,8 +88,13 @@ export declare class TeamMemberLauncher {
      * 返回 null：Team 面不可用、或该节点尚无可寻址成员（未创建 / 已降级）。
      */
     memberStatusOf(sessionId: string, nodeId: string): TeamMemberViewLike['status'] | null;
+    /** 成员当前模型选择（官方 AgentModel 的步进固化值；旧核返回 null）。 */
+    private currentSelectionOf;
     /**
-     * 应用成员级组成：留存（供重发布重装）并登记本轮护栏上限。
+     * 应用成员级组成：留存（供重发布重装）、提交模型选择并登记本轮护栏上限。
+     *
+     * 新核（0.2.2+）必须在本回合派发前经官方 `agent.model.select()` 提交——官方在步进准备
+     * 阶段固化 selection，派发后再写只能等下一轮；旧核由贡献的 agent/request 瀑布接管。
      */
     private applyMemberComposition;
     /** 记录成员组成签名（首次）。 */
