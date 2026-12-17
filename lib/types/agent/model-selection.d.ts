@@ -44,6 +44,60 @@ export interface NodeModelConfig {
  */
 export declare function composeNodeSelection(config: NodeModelConfig, current: ModelSelectionLike | null): ModelSelectionLike | null;
 /**
+ * 官方 provider 能力位的最小消费面（rc.3 SubagentCapabilities）。
+ * 只消费 agentOptions 位；其余位由官方自行校验，插件不参与。
+ */
+export interface SubagentCapabilitiesLike {
+    readonly agentOptions: boolean;
+}
+/** 官方 subagents 服务的 provider 探测面（最小结构：只需 getProvider）。 */
+export interface ProviderLookupLike {
+    getProvider?(name: string): unknown;
+}
+/**
+ * 官方 provider 句柄（按名取；用于能力位探测）。
+ * 官方 SubagentRuntime.getProvider(name) 返回带 capabilities 的 provider
+ * （UP/dsh-subagent/src/index.ts:626-628）；缺席/抛错 → undefined
+ * （能力位按不可读处理，见 resolveAgentOptionsForProvider）。
+ */
+export declare function providerHandleOf(service: ProviderLookupLike | null | undefined, name: string): unknown;
+/** 创建期 agentOptions（官方 AgentOptions 的模型三字段子集）。 */
+export interface AgentOptionsLike {
+    provider?: string;
+    model?: string;
+    reasoningEffort?: string;
+}
+/** 能力位判定结果（unknown = 不可读，按不支持处理）。 */
+export type AgentOptionsCapability = 'supported' | 'unsupported' | 'unknown';
+/**
+ * 探测 provider 是否支持 agentOptions 能力位（纯函数，运行时守卫）。
+ *
+ * 不可读（provider 缺席 / capabilities 缺席 / 形状漂移）一律按 'unknown' 返回——
+ * 宁可退回官方继承路由，也不冒 UNSUPPORTED_CAPABILITY 硬失败的风险。
+ */
+export declare function agentOptionsCapabilityOf(provider: unknown): AgentOptionsCapability;
+/**
+ * 规范化创建期 agentOptions：空白字段按未配置剔除；全空返回 null（= 无需下发）。
+ */
+export declare function normalizeAgentOptions(desired: AgentOptionsLike | null | undefined): AgentOptionsLike | null;
+/** 下发决策：能否下发 agentOptions + 是否降级 + 降级诊断原因。 */
+export interface AgentOptionsDecision {
+    /** 可安全下发的 agentOptions（不支持/不可读时为 undefined = 不传该参数）。 */
+    agentOptions?: AgentOptionsLike;
+    /** true = 因 provider 不支持（或能力位不可读）而降级为官方继承路由。 */
+    degraded: boolean;
+    /** 降级诊断原因（供调用方写日志；含 'agentOptions' 便于检索）。 */
+    reason?: string;
+}
+/**
+ * 按 provider 能力位决定是否下发创建期 agentOptions（纯函数）。
+ *
+ * - 无选择（desired 为 null/全空）→ 不下发也不降级（保持官方继承路由）；
+ * - 能力位 supported → 下发规范化后的参数；
+ * - 能力位 unsupported / unknown → 不下发并标记降级（调用方记录诊断日志）。
+ */
+export declare function resolveAgentOptionsForProvider(desired: AgentOptionsLike | null | undefined, provider: unknown): AgentOptionsDecision;
+/**
  * 在 childCtx 上安装模型选择双瀑布监听（官方旧版 installModelSelection 的零依赖移植；
  * 仅 0.2.1 及以前使用——0.2.2+ 由 contribution 判定后不安装，改走 agent.model.select）。
  * 返回 disposer（官方契约：贡献必须返回该次安装的清理器）。
@@ -75,9 +129,10 @@ export interface ModelSelectionSetup {
     /**
      * 在创建窗口内夹住一段「本次创建应有的模型选择」。
      *
-     * 为什么需要：对无法经官方创建参数携带路由的子代理（Team 成员由官方 Team 服务建立，
-     * 不接受 agentOptions），必须在创建窗口内就让 selection 就位；否则首个步骤用错模型。
-     * 新核由宿主在 `agent/created` 内 applyTo 提交官方 AgentModel，旧核由贡献瀑布接管。
+     * 为什么需要：创建期 agentOptions 只能表达 provider/model/reasoningEffort 三元组，
+     * 且要求 provider 具备 agentOptions 能力位；本夹具保证贡献（childCtx 作用域装配）无论
+     * 走哪条通道都能在同一创建窗口内拿到本次选择——旧核由贡献瀑布接管，新核由宿主在
+     * `agent/created` 内 applyTo 提交官方 AgentModel。
      */
     withPending<T>(selection: ModelSelectionLike | undefined, operation: () => Promise<T>): Promise<T>;
     /**

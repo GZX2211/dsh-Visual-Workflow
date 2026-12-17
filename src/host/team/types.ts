@@ -43,6 +43,13 @@ export interface TeamActivationSpecLike {
   name: string
   prompt: Array<{ type: 'text'; text: string }>
   parent: unknown
+  /**
+   * 创建期模型路由覆盖（官方 SubagentStartRequest.agentOptions，rc.3 types.ts:185）。
+   * 对所有路径可用：官方 manager 据此解析 initialModel 并在创建时交给 agents.create
+   * （manager.ts:360-361,409-411）→ 成员首回合即用节点指定模型。
+   * 仅在 provider 声明 capabilities.agentOptions 时下发（否则官方抛 UNSUPPORTED_CAPABILITY）。
+   */
+  agentOptions?: { provider?: string; model?: string; reasoningEffort?: string }
   signal: AbortSignal
   delivery: 'parent' | 'caller'
 }

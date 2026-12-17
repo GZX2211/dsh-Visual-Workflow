@@ -5,8 +5,12 @@
 // 官方事实（rc.3 源码实证，UP/dsh-subagent/src）：
 //   - AgentTeam 的创建/通信/名册/等待 API 已全删；Team 能力下沉到 ctx.subagents 原语；
 //   - 成员发现：listDescendants(root.id)（:465），name/label 匹配、activity→status；
-//   - 新建：startActivation({provider,label,name,prompt,parent,signal,delivery})（:275），
+//   - 新建：startActivation({provider,label,name,prompt,parent,agentOptions?,signal,delivery})（:275），
 //     parent 必须是 agents.get(sessionId) 同一 live Agent（否则 UNAUTHORIZED）；
+//     agentOptions 为创建期模型路由（SubagentStartRequest.agentOptions，types.ts:185；
+//     官方 manager 据此解析 initialModel 交给 agents.create，manager.ts:360-361,409-411）
+//     → 成员首回合即用节点指定模型；要求 provider 具备 capabilities.agentOptions
+//     （否则官方 assertCapabilities 抛 UNSUPPORTED_CAPABILITY，index.ts:666-682）；
 //   - 投递：resolveName(root,name,signal)（:347）→ targetId，再 sendMessage（:384）；
 //   - 名额：capacityOf(root) = {running,limit}（:316）；
 //   - 中断/等待：interrupt（:408）/ waitForTreeWork（:367）。
@@ -33,7 +37,7 @@ import {
 } from '../team/index.js'
 import type { ChildPromptSetup, ChildPromptState } from './prompt-setup.js'
 import type { ChildToolFilterSetup } from './child-tool-filter.js'
-import { composeNodeSelection } from './model-selection.js'
+import { composeNodeSelection, providerHandleOf, resolveAgentOptionsForProvider } from './model-selection.js'
 import type { ModelSelectionLike, ModelSelectionSetup } from './model-selection.js'
 import type { AgentsServiceLike, SubagentsServiceLike, ToolsView } from './runner.js'
 import type { ReactGuardBridge } from './guards.js'
@@ -188,9 +192,24 @@ export class TeamMemberLauncher {
       )
     }
 
-    // 新建成员继承 Lead 的当前路由（官方 Team 请求不接受 agentOptions）：节点未配置路由时
-    // 以该路由为基准，只配置思考强度的节点也能在创建窗口内只改强度。
+    // 新建成员继承 Lead 的当前路由（官方 rc.3 的 startActivation 与普通节点路径同源，
+    // 接受创建期 agentOptions）：节点未配置路由时以该路由为基准，只配置思考强度的节点
+    // 也能在创建窗口内只改强度。
     const selection = selectionOf(node, input.thinking, this.deps.modelSelection.currentOf(root))
+    // 创建期模型路由：官方据此解析 initialModel 并在创建时交给 agents.create
+    // （UP/dsh-subagent/src/manager.ts:360-361,409-411）→ 成员首回合即用节点指定模型。
+    // 能力位防御：provider 不支持 agentOptions 时不下发该参数（官方会抛 UNSUPPORTED_CAPABILITY），
+    // 退回官方继承路由并留下诊断日志，成员仍可正常创建。
+    const agentOptionsDecision = resolveAgentOptionsForProvider(
+      selection,
+      providerHandleOf(subagents, provider),
+    )
+    if (agentOptionsDecision.degraded) {
+      this.deps.logger?.warn(
+        `[visual-workflow] Team 成员「${name}」指定的模型路由未生效：provider「${provider}」` +
+        `${agentOptionsDecision.reason}；已退回官方继承路由（Lead 当前模型），成员仍可正常创建。`,
+      )
+    }
     const promptState: ChildPromptState = { systemPrompt: rolePrompt, injectSystemPrompt, injectToolSections }
     const spawned = await this.deps.promptSetup.withPending(promptState, () =>
       this.deps.toolFilter.withPending(tools, () =>
@@ -205,6 +224,10 @@ export class TeamMemberLauncher {
             parent: root,
             // 首条消息只放插件任务块；成员身份由官方上下文本身注入，不重复插前缀。
             prompt: [...input.blocks],
+            // 创建期模型路由（rc.3 统一入口；provider 能力位不支持时该字段缺席）。
+            ...(agentOptionsDecision.agentOptions
+              ? { agentOptions: agentOptionsDecision.agentOptions }
+              : {}),
             signal: input.signal,
             delivery: 'parent',
           }))))
@@ -292,6 +315,11 @@ export class TeamMemberLauncher {
    *
    * 新核（0.2.2+）必须在本回合派发前经官方 `agent.model.select()` 提交——官方在步进准备
    * 阶段固化 selection，派发后再写只能等下一轮；旧核由贡献的 agent/request 瀑布接管。
+   *
+   * 与创建期 agentOptions 的关系：创建路径已把同一选择交给官方（initialModel），
+   * 此处的 select 因值相同而是幂等空操作；复用路径（成员已存在）只能靠它改选。
+   * 能力位不支持而降级时，成员多为外部后端（非本地 Agent），此处取不到官方 Agent，
+   * select 自然不生效——成员保持官方继承路由。
    */
   private applyMemberComposition(
     childId: string,

@@ -132,7 +132,27 @@ interface Harness {
   setSignature(value: string): void
 }
 
-async function makeHarness(options: { root?: boolean; provider?: string; service?: boolean; toolFace?: boolean; memberLimit?: number; capacityRunning?: number; capacityLimit?: number } = {}): Promise<Harness> {
+/**
+ * 官方 provider 能力位（rc.3 SubagentCapabilities 形态；UP/dsh-subagent/src/types.ts:140-146）。
+ * agentOptions 位决定官方是否接受创建期 agentOptions（assertCapabilities 会以
+ * UNSUPPORTED_CAPABILITY 拒绝不支持的后端）。
+ */
+interface ProviderCapabilities {
+  agentOptions: boolean
+  agentPreset: boolean
+  outputSchema: boolean
+  depthLimit: boolean
+}
+
+/** 默认能力位 = spawn/fork in-process 形态（全部支持）。 */
+const FULL_CAPABILITIES: ProviderCapabilities = {
+  agentOptions: true,
+  agentPreset: true,
+  outputSchema: true,
+  depthLimit: true,
+}
+
+async function makeHarness(options: { root?: boolean; provider?: string; service?: boolean; toolFace?: boolean; memberLimit?: number; capacityRunning?: number; capacityLimit?: number; providerCapabilities?: ProviderCapabilities } = {}): Promise<Harness> {
   const dir = await mkdtemp(join(tmpdir(), 'vw-member-launcher-'))
   cleanups.push(() => rm(dir, { recursive: true, force: true }))
   const store = new FlowStore(dir)
@@ -193,7 +213,16 @@ async function makeHarness(options: { root?: boolean; provider?: string; service
             : children.get(id)),
         } as never
       : null),
-    subagents: () => ({ getProvider: (name: string) => ((options.provider ?? 'spawn') === name ? { name } : undefined) } as never),
+    subagents: () => ({
+      // 官方 provider 形态：capabilities 能力位 + inheritsParentContext（rc.3 SubagentProvider）。
+      getProvider: (name: string) => ((options.provider ?? 'spawn') === name
+        ? {
+            name,
+            capabilities: { ...(options.providerCapabilities ?? FULL_CAPABILITIES) },
+            inheritsParentContext: false,
+          }
+        : undefined),
+    } as never),
     teams: () => ((options.service ?? true) ? (runtime as unknown as TeamRuntimeLike) : null),
     toolsView: {
       visibleToolNames: async () => [],
@@ -351,6 +380,71 @@ describe('TeamMemberLauncher.start（创建路径）', () => {
     const h2 = await makeHarness()
     await h2.launcher.start(memberInput())
     expect(h2.react.setLimit).toHaveBeenCalledWith('child-1', undefined)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 首回合模型指定（创建期 agentOptions）+ 官方能力位防御
+// ---------------------------------------------------------------------------
+// 官方事实（rc.3）：startActivation 是统一入口，SubagentStartRequest.agentOptions 对所有路径
+// 可用（UP/dsh-subagent/src/types.ts:185）；官方 manager 用 spec.agentOptions 解析出
+// initialModel 并在创建时交给 agents.create（manager.ts:360-361,409-411）。
+// → Team 成员创建时下发 agentOptions，首回合即用节点指定模型。
+
+describe('TeamMemberLauncher.start（首回合模型指定 / 能力位防御）', () => {
+  it('创建成员时按节点配置下发 agentOptions（首回合即用节点指定模型）', async () => {
+    const h = await makeHarness()
+    const result = await h.launcher.start(memberInput({ thinking: 'high' }))
+
+    expect(result?.created).toBe(true)
+    expect(h.spawns[0]?.spec.agentOptions).toEqual({
+      provider: 'commandcode',
+      model: 'deepseek/deepseek-v4.1-flash',
+      reasoningEffort: 'high',
+    })
+  })
+
+  it('节点未配置强度：agentOptions 只带路由（留空=所选模型默认强度）', async () => {
+    const h = await makeHarness()
+    await h.launcher.start(memberInput())
+
+    expect(h.spawns[0]?.spec.agentOptions).toEqual({
+      provider: 'commandcode',
+      model: 'deepseek/deepseek-v4.1-flash',
+    })
+  })
+
+  it('只配置 reasoning：agentOptions 以 Lead 当前路由为基准只改强度', async () => {
+    const h = await makeHarness()
+    await h.launcher.start(memberInput({
+      node: roleNode('n-be-dev', '后端开发工程师', { provider: '', model: '', reasoning: 'low' }),
+    }))
+
+    expect(h.spawns[0]?.spec.agentOptions).toEqual({
+      provider: 'lead-provider',
+      model: 'lead-model',
+      reasoningEffort: 'low',
+    })
+  })
+
+  it('节点未配置路由且无强度 → 不下发 agentOptions（保持官方继承路由）', async () => {
+    const h = await makeHarness()
+    await h.launcher.start(memberInput({
+      node: roleNode('n-be-dev', '后端开发工程师', { provider: '', model: '', reasoning: '' }),
+    }))
+
+    expect(h.spawns[0]?.spec).not.toHaveProperty('agentOptions')
+  })
+
+  it('provider 不支持 agentOptions 能力位 → 不下发该参数并记录诊断（成员仍创建成功）', async () => {
+    const h = await makeHarness({
+      providerCapabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false },
+    })
+    const result = await h.launcher.start(memberInput())
+
+    expect(result?.created).toBe(true)
+    expect(h.spawns[0]?.spec).not.toHaveProperty('agentOptions')
+    expect(h.logger.warn).toHaveBeenCalledWith(expect.stringContaining('agentOptions'))
   })
 })
 

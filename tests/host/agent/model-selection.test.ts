@@ -14,8 +14,11 @@
 
 import { describe, expect, it } from 'vitest'
 import {
+  agentOptionsCapabilityOf,
   composeNodeSelection,
   createModelSelectionSetup,
+  normalizeAgentOptions,
+  resolveAgentOptionsForProvider,
   type ModelSelectionLike,
   type SelectionAgentLike,
   type SelectionChildContext,
@@ -408,5 +411,90 @@ describe('新核官方 AgentModel 通道（Agent.model.select）', () => {
     setup.bindParent(ctx, { provider: '', model: '' }, 'session-1', agent)
 
     expect(agent.selected).toEqual([])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 官方能力位防御（agentOptions 能力探测）
+// ---------------------------------------------------------------------------
+// 官方事实（rc.3）：
+//   - SubagentCapabilities.agentOptions 是 provider 的能力位
+//     （UP/dsh-subagent/src/types.ts:140-146）；
+//   - startActivation → assertCapabilities：请求带 agentOptions 而 provider 能力位为 false
+//     时抛 SubagentError(..., 'UNSUPPORTED_CAPABILITY')（index.ts:275-281,666-682）——
+//     节点创建直接失败；
+//   - spawn/fork in-process 声明 agentOptions:true；out-of-process 后端声明
+//     NO_START_CAPABILITIES（agentOptions:false，out-of-process.ts:54-60）。
+// 插件对策：以运行时能力位为准（不硬编码后端名），不支持则不下发该参数（退回继承路由）。
+
+describe('官方能力位探测（agentOptions）', () => {
+  it('capabilities.agentOptions === true → supported（可下发创建期路由）', () => {
+    expect(agentOptionsCapabilityOf({
+      name: 'spawn',
+      capabilities: { agentOptions: true, agentPreset: true, outputSchema: true, depthLimit: true },
+      inheritsParentContext: false,
+    })).toBe('supported')
+  })
+
+  it('capabilities.agentOptions === false → unsupported（不得下发，否则官方硬失败）', () => {
+    expect(agentOptionsCapabilityOf({
+      name: 'acp',
+      capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false },
+      inheritsParentContext: false,
+    })).toBe('unsupported')
+  })
+
+  it('provider 缺席 / capabilities 缺席 / 形状漂移 → unknown（按不支持处理，宁可退回继承路由）', () => {
+    expect(agentOptionsCapabilityOf(undefined)).toBe('unknown')
+    expect(agentOptionsCapabilityOf(null)).toBe('unknown')
+    expect(agentOptionsCapabilityOf({ name: 'spawn' })).toBe('unknown')
+    expect(agentOptionsCapabilityOf({ capabilities: 'nope' })).toBe('unknown')
+    expect(agentOptionsCapabilityOf({ capabilities: { agentOptions: 'yes' } })).toBe('unknown')
+  })
+
+  it('normalizeAgentOptions：空白字段按未配置剔除；全空返回 null', () => {
+    expect(normalizeAgentOptions({ provider: ' deepseek ', model: 'chat', reasoningEffort: ' high ' }))
+      .toEqual({ provider: 'deepseek', model: 'chat', reasoningEffort: 'high' })
+    expect(normalizeAgentOptions({ provider: '', model: '  ', reasoningEffort: '' })).toBeNull()
+    expect(normalizeAgentOptions(null)).toBeNull()
+  })
+
+  it('resolveAgentOptionsForProvider：能力位支持 → 下发规范化后的 agentOptions', () => {
+    const decision = resolveAgentOptionsForProvider(
+      { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' },
+      { name: 'spawn', capabilities: { agentOptions: true } },
+    )
+    expect(decision).toEqual({
+      agentOptions: { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' },
+      degraded: false,
+    })
+  })
+
+  it('resolveAgentOptionsForProvider：能力位不支持 → 不下发 agentOptions 且标记降级（附诊断原因）', () => {
+    const decision = resolveAgentOptionsForProvider(
+      { provider: 'deepseek', model: 'deepseek-chat' },
+      { name: 'acp', capabilities: { agentOptions: false } },
+    )
+    expect(decision.agentOptions).toBeUndefined()
+    expect(decision.degraded).toBe(true)
+    expect(decision.reason).toContain('agentOptions')
+  })
+
+  it('resolveAgentOptionsForProvider：能力位不可读 → 同样降级（不让节点创建硬失败）', () => {
+    const decision = resolveAgentOptionsForProvider(
+      { provider: 'deepseek', model: 'deepseek-chat' },
+      undefined,
+    )
+    expect(decision.agentOptions).toBeUndefined()
+    expect(decision.degraded).toBe(true)
+  })
+
+  it('resolveAgentOptionsForProvider：无选择（节点未配置路由且无强度）→ 不下发也不降级', () => {
+    const decision = resolveAgentOptionsForProvider(
+      null,
+      { name: 'acp', capabilities: { agentOptions: false } },
+    )
+    expect(decision.agentOptions).toBeUndefined()
+    expect(decision.degraded).toBe(false)
   })
 })

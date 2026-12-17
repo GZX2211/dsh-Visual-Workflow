@@ -33,7 +33,7 @@ import type { NodeRunner, NodeStartInput, OrchestratorLogger } from '../orchestr
 import { consumeReactCappedOf, type ReactGuardBridge } from './guards.js'
 import { renderTemplate, TASK_FALLBACK } from '../prompts/index.js'
 import { CHILD_AGENT_HIDDEN_TOOLS, RESERVED_TRANSPORT_TOOL, TEAM_TOOL_NAMES, WF_FINISH, WF_RUN_NODE, WF_RUN_NODE_WAIT } from '../shared/protocol.js'
-import { composeNodeSelection } from './model-selection.js'
+import { composeNodeSelection, providerHandleOf, resolveAgentOptionsForProvider } from './model-selection.js'
 import type { ModelSelectionSetup, SelectionChildContext } from './model-selection.js'
 import type { ChildPromptSetup, ChildPromptState } from './prompt-setup.js'
 import type { ChildToolFilterSetup } from './child-tool-filter.js'
@@ -806,6 +806,20 @@ export class NodeAgentRunner implements NodeRunner {
     // 会被 0.2.2-rc.1 主循环判为「步进后改强度」并抛错。
     const reasoning = String(input.thinking ?? node.data?.reasoning ?? '').trim()
     if (reasoning) agentOptions.reasoningEffort = reasoning
+    // 【能力位防御】官方 assertCapabilities（UP/dsh-subagent/src/index.ts:275-281,666-682）在
+    // provider 缺少 agentOptions 能力位时抛 UNSUPPORTED_CAPABILITY（外部后端声明
+    // NO_START_CAPABILITIES，agentOptions:false）→ 节点创建直接失败。以**运行时能力位**为准
+    // （不硬编码后端名）：不支持（或不可读）则不下发该参数，退回官方继承路由并记诊断日志。
+    const agentOptionsDecision = resolveAgentOptionsForProvider(
+      agentOptions,
+      providerHandleOf(subagents, provider),
+    )
+    if (agentOptionsDecision.degraded) {
+      this.deps.logger?.warn(
+        `[visual-workflow] 节点「${node.id}」指定的模型路由未生效：子代理 provider「${provider}」` +
+        `${agentOptionsDecision.reason}；已退回官方继承路由（父代理当前模型），节点仍可正常创建。`,
+      )
+    }
 
     const promptState: ChildPromptState = {
       systemPrompt: rolePrompt,
@@ -833,7 +847,9 @@ export class NodeAgentRunner implements NodeRunner {
           // 激活 API 直接读取顶层 parent/prompt，嵌套 request 会在身份校验时失败。
           prompt,
           parent,
-          ...(Object.keys(agentOptions).length > 0 ? { agentOptions } : {}),
+          ...(agentOptionsDecision.agentOptions
+            ? { agentOptions: agentOptionsDecision.agentOptions }
+            : {}),
           signal: input.signal,
           // 父代理经 subagent/end 观察结算，保持既有编排回写行为。
           delivery: 'parent',

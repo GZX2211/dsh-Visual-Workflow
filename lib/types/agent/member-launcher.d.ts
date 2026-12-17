@@ -95,6 +95,11 @@ export declare class TeamMemberLauncher {
      *
      * 新核（0.2.2+）必须在本回合派发前经官方 `agent.model.select()` 提交——官方在步进准备
      * 阶段固化 selection，派发后再写只能等下一轮；旧核由贡献的 agent/request 瀑布接管。
+     *
+     * 与创建期 agentOptions 的关系：创建路径已把同一选择交给官方（initialModel），
+     * 此处的 select 因值相同而是幂等空操作；复用路径（成员已存在）只能靠它改选。
+     * 能力位不支持而降级时，成员多为外部后端（非本地 Agent），此处取不到官方 Agent，
+     * select 自然不生效——成员保持官方继承路由。
      */
     private applyMemberComposition;
     /** 记录成员组成签名（首次）。 */

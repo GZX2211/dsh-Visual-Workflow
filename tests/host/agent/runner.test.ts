@@ -70,9 +70,32 @@ function blocks(text = '任务块'): Array<{ type: 'text'; text: string }> {
   return [{ type: 'text', text }]
 }
 
-/** 子代理服务 fake：记录创建/派发/中断（0.3.0 顶层 spec 面；无 getProvider，走 list 回退）。 */
+/** 官方 provider 能力位（rc.3 SubagentCapabilities 形态；UP/dsh-subagent/src/types.ts:140-146）。 */
+interface ProviderCapabilities {
+  agentOptions: boolean
+  agentPreset: boolean
+  outputSchema: boolean
+  depthLimit: boolean
+}
+
+/** 默认能力位 = spawn/fork in-process 形态（全部支持）。 */
+const FULL_CAPABILITIES: ProviderCapabilities = {
+  agentOptions: true,
+  agentPreset: true,
+  outputSchema: true,
+  depthLimit: true,
+}
+
+/** 官方 provider 形态（rc.3 SubagentProvider）：能力位 + 父上下文继承标志。 */
+function fakeProvider(name: string, capabilities: ProviderCapabilities = FULL_CAPABILITIES): unknown {
+  return { name, capabilities: { ...capabilities }, inheritsParentContext: false }
+}
+
+/** 子代理服务 fake：记录创建/派发/中断（0.3.0 顶层 spec 面；getProvider 按名探测）。 */
 class FakeSubagents implements SubagentsServiceLike {
   providers: string[] = ['spawn', 'fork', 'acp']
+  /** provider 能力位（用例可改为「不支持 agentOptions」的外部后端形态）。 */
+  providerCapabilities: ProviderCapabilities = { ...FULL_CAPABILITIES }
   started: SubagentActivationSpecLike[] = []
   /** 复用派发记录（sendMessage 为官方唯一投递通道）。 */
   dispatches: Array<{ sender: unknown; targetId: string; content: unknown[]; signal?: AbortSignal }> = []
@@ -83,6 +106,10 @@ class FakeSubagents implements SubagentsServiceLike {
   private seq = 0
   list(): string[] {
     return [...this.providers]
+  }
+  /** 官方 provider 按名探测（返回带能力位的 provider 形态）。 */
+  getProvider(name: string): unknown {
+    return this.providers.includes(name) ? fakeProvider(name, this.providerCapabilities) : undefined
   }
   async startActivation(spec: SubagentActivationSpecLike): Promise<{ childId: string }> {
     this.started.push(spec)
@@ -151,12 +178,13 @@ interface RunnerHarness<S extends SubagentsServiceLike = FakeSubagents> {
   toolsView: FakeToolsView
     react: { setLimit: ReturnType<typeof vi.fn>; drop: ReturnType<typeof vi.fn>; consumeCapped: ReturnType<typeof vi.fn> }
     modelSelection: {
-      contribution: ReturnType<typeof vi.fn>
-      attach: ReturnType<typeof vi.fn>
-      applyTo: ReturnType<typeof vi.fn>
-      currentOf: ReturnType<typeof vi.fn>
-    }
-    promptSetup: { contribution: ReturnType<typeof vi.fn>; attach: ReturnType<typeof vi.fn> }
+    contribution: ReturnType<typeof vi.fn>
+    attach: ReturnType<typeof vi.fn>
+    applyTo: ReturnType<typeof vi.fn>
+    currentOf: ReturnType<typeof vi.fn>
+  }
+  promptSetup: { contribution: ReturnType<typeof vi.fn>; attach: ReturnType<typeof vi.fn> }
+  logger: { warn: ReturnType<typeof vi.fn>; info: ReturnType<typeof vi.fn>; debug: ReturnType<typeof vi.fn> }
 }
 
 async function makeHarness<S extends SubagentsServiceLike = FakeSubagents>(subagents?: S): Promise<RunnerHarness<S>> {
@@ -176,6 +204,7 @@ async function makeHarness<S extends SubagentsServiceLike = FakeSubagents>(subag
     currentOf: vi.fn((): ModelSelectionLike | null => null),
   }
     const promptSetup = { contribution: vi.fn(() => () => {}), withPending: vi.fn((_state, operation) => operation()), attach: vi.fn() }
+  const logger = { warn: vi.fn(), info: vi.fn(), debug: vi.fn() }
   const runner = new NodeAgentRunner({
     store,
     agents: () => agents,
@@ -185,8 +214,9 @@ async function makeHarness<S extends SubagentsServiceLike = FakeSubagents>(subag
     react: react as unknown as ReactGuardBridge,
     modelSelection: modelSelection as unknown as ModelSelectionSetup,
     promptSetup: promptSetup as unknown as ChildPromptSetup,
+    logger,
   })
-  return { runner, store, subagents: service, agents, toolsView, react, modelSelection, promptSetup }
+  return { runner, store, subagents: service, agents, toolsView, react, modelSelection, promptSetup, logger }
 }
 
 /**
@@ -482,6 +512,20 @@ describe('NodeAgentRunner 创建/复用/派发', () => {
     expect(h.react.setLimit).toHaveBeenCalledWith('child-1', 7)
   })
 
+  it('provider 不支持 agentOptions 能力位 → 不下发该参数并记录诊断（节点创建不硬失败）', async () => {
+    // 官方 rc.3：startActivation → assertCapabilities（index.ts:275-281,666-682）会以
+    // UNSUPPORTED_CAPABILITY 拒绝带 agentOptions 的请求（外部后端 NO_START_CAPABILITIES）。
+    const h = await makeHarness()
+    h.subagents.providerCapabilities = { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false }
+    await h.store.saveToolCombo({ id: 'combo-c1', name: 'c1', tools: ['read'], mcpServers: [] })
+
+    const result = await h.runner.startNodeTask(taskInput())
+
+    expect(result).toEqual({ childId: 'child-1', created: true })
+    expect(h.subagents.started[0]).not.toHaveProperty('agentOptions')
+    expect(h.logger.warn).toHaveBeenCalledWith(expect.stringContaining('agentOptions'))
+  })
+
   it('签名一致复用：不重建；签名变化（rolePrompt）→ 重建且旧 child 上报 + 尽力中断', async () => {
     const h = await makeHarness()
     await h.store.saveToolCombo({ id: 'combo-c1', name: 'c1', tools: ['read'], mcpServers: [] })
@@ -765,7 +809,7 @@ describe('childVisibilityContribution（CHILD_AGENT_HIDDEN_TOOLS 双保险隐藏
 
 /** rc1 面子代理服务 fake（getProvider 探测 / 顶层 startActivation / sendMessage / interrupt）。 */
 class Rc1FakeSubagents implements SubagentsServiceLike {
-  providers: Record<string, unknown> = { spawn: {}, fork: {}, acp: {} }
+  providers: Record<string, unknown> = { spawn: fakeProvider('spawn'), fork: fakeProvider('fork'), acp: fakeProvider('acp') }
   started: SubagentActivationSpecLike[] = []
   sent: Array<{ sender: unknown; targetId: string; content: unknown[]; signal?: AbortSignal }> = []
   interrupts: Array<{ childId: string; authority: { kind: 'user' } }> = []
@@ -797,7 +841,7 @@ class Rc1FakeSubagents implements SubagentsServiceLike {
  * 用于验证「仅有旧创建方法被判定不支持创建」「无 sendMessage 时投递明确报错」两条 rc.3 行为。
  */
 class Rc1QueueOnlySubagents implements SubagentsServiceLike {
-  providers: Record<string, unknown> = { spawn: {} }
+  providers: Record<string, unknown> = { spawn: fakeProvider('spawn') }
   started: SubagentContinuableSpecLike[] = []
   queued: Array<{ parent: unknown; childId: string; content: unknown[]; source: unknown; signal?: AbortSignal }> = []
   interrupts: Array<{ childId: string; authority: { kind: 'user' } }> = []
@@ -828,7 +872,7 @@ class Rc1QueueOnlySubagents implements SubagentsServiceLike {
  * 用于锁定新宿主的统一激活入口与请求形状。
  */
 class ActivationFakeSubagents implements SubagentsServiceLike {
-  providers: Record<string, unknown> = { spawn: {}, fork: {} }
+  providers: Record<string, unknown> = { spawn: fakeProvider('spawn'), fork: fakeProvider('fork') }
   activations: SubagentActivationSpecLike[] = []
   sent: Array<{ sender: unknown; targetId: string; content: unknown[]; signal?: AbortSignal }> = []
   interrupts: Array<{ childId: string; authority: { kind: 'user' } }> = []
@@ -1325,7 +1369,7 @@ describe('DSH 0.2.1 子代理 seam（startActivation）', () => {
 
 /** rc.3 面：仅 startActivation（顶层 spec）+ sendMessage + interrupt + getProvider。 */
 class Rc3ActivationFakeSubagents implements SubagentsServiceLike {
-  providers: Record<string, unknown> = { spawn: {}, fork: {} }
+  providers: Record<string, unknown> = { spawn: fakeProvider('spawn'), fork: fakeProvider('fork') }
   activations: SubagentActivationSpecLike[] = []
   sent: Array<{ sender: unknown; targetId: string; content: unknown[] }> = []
   interrupts: Array<{ childId: string; authority: unknown }> = []
